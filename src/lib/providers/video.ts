@@ -398,26 +398,52 @@ async function generateArkSeedanceVideo(
 
     let createRes = await submitTask(buildPayload(primaryMode));
 
-    // Graceful fallback if role field or multi-ref isn't supported by a specific Seedance variant
+    // Graceful multi-step fallback for Seedance 2.5 parameter & privacy rules:
+    // 1. If a local FFmpeg-extracted tail frame triggers PrivacyInformation ("may contain real person"),
+    //    automatically fall back to Seedream's trusted reference_image URLs (or text_only).
+    // 2. If role / multi-ref triggers 400, fall back to single_i2v / text_only.
     if (!createRes.ok && createRes.status === 400) {
-      const firstErr = await createRes.text().catch(() => "");
-      if (
+      let lastErr = await createRes.text().catch(() => "");
+
+      const isPrivacyBlock =
+        /PrivacyInformation|real person|InputImageSensitiveContentDetected/i.test(
+          lastErr
+        );
+      const isParamIssue =
         /role|reference|first\/last|first_frame|image_url|ratio|mixed/i.test(
-          firstErr
-        )
-      ) {
-        if (prevFrameDataUrl && primaryMode === "first_frame_only") {
-          createRes = await submitTask(buildPayload("first_frame_no_role"));
-        } else if (refUrls.length > 0 && primaryMode === "reference") {
-          createRes = await submitTask(buildPayload("single_i2v"));
-        } else {
-          throw new Error(
-            `Seedance 任务创建失败 (400): ${firstErr.slice(0, 350)}`
-          );
+          lastErr
+        );
+
+      const fallbackModes: Array<
+        "first_frame_no_role" | "reference" | "single_i2v" | "text_only"
+      > = [];
+
+      if (primaryMode === "first_frame_only") {
+        if (!isPrivacyBlock && isParamIssue) {
+          fallbackModes.push("first_frame_no_role");
         }
-      } else {
+        if (refUrls.length > 0) {
+          fallbackModes.push("reference", "single_i2v");
+        }
+        fallbackModes.push("text_only");
+      } else if (primaryMode === "reference") {
+        if (!isPrivacyBlock && isParamIssue && refUrls.length > 0) {
+          fallbackModes.push("single_i2v");
+        }
+        fallbackModes.push("text_only");
+      }
+
+      for (const nextMode of fallbackModes) {
+        if (!isPrivacyBlock && !isParamIssue) break;
+        createRes = await submitTask(buildPayload(nextMode));
+        if (createRes.ok) break;
+        lastErr = await createRes.text().catch(() => "");
+        if (createRes.status !== 400) break;
+      }
+
+      if (!createRes.ok) {
         throw new Error(
-          `Seedance 任务创建失败 (400): ${firstErr.slice(0, 350)}`
+          `Seedance 任务创建失败 (${createRes.status}): ${lastErr.slice(0, 350)}`
         );
       }
     }
