@@ -331,7 +331,7 @@ async function generateArkSeedanceVideo(
     const duration = Math.min(Math.max(Math.round(shot.durationSec || 5), 4), 10);
 
     const buildPayload = (
-      mode: "first_frame_and_refs" | "first_frame_only" | "reference" | "single_i2v" | "text_only"
+      mode: "first_frame_only" | "first_frame_no_role" | "reference" | "single_i2v" | "text_only"
     ) => {
       const content: Array<Record<string, unknown>> = [
         {
@@ -339,20 +339,15 @@ async function generateArkSeedanceVideo(
           text: prompt,
         },
       ];
-      if (mode === "first_frame_and_refs" && prevFrameDataUrl) {
+      if (mode === "first_frame_only" && prevFrameDataUrl) {
+        // Volcengine Seedance forbids mixing first/last frame with reference_image in one request;
+        // the previous shot's tail frame already preserves characters & scene continuity.
         content.push({
           type: "image_url",
           image_url: { url: prevFrameDataUrl },
           role: "first_frame",
         });
-        for (const refUrl of refUrls.slice(0, 2)) {
-          content.push({
-            type: "image_url",
-            image_url: { url: refUrl },
-            role: "reference_image",
-          });
-        }
-      } else if (mode === "first_frame_only" && prevFrameDataUrl) {
+      } else if (mode === "first_frame_no_role" && prevFrameDataUrl) {
         content.push({
           type: "image_url",
           image_url: { url: prevFrameDataUrl },
@@ -375,7 +370,9 @@ async function generateArkSeedanceVideo(
         model: settings.arkVideoModel,
         content,
         ratio:
-          mode === "first_frame_only" || mode === "single_i2v"
+          mode === "first_frame_only" ||
+          mode === "first_frame_no_role" ||
+          mode === "single_i2v"
             ? "adaptive"
             : project.aspectRatio,
         duration,
@@ -394,22 +391,24 @@ async function generateArkSeedanceVideo(
       });
 
     const primaryMode = prevFrameDataUrl
-      ? refUrls.length > 0
-        ? "first_frame_and_refs"
-        : "first_frame_only"
+      ? "first_frame_only"
       : refUrls.length > 0
         ? "reference"
         : "text_only";
 
     let createRes = await submitTask(buildPayload(primaryMode));
 
-    // Graceful fallback if combined first_frame + reference_image or role field isn't supported
+    // Graceful fallback if role field or multi-ref isn't supported by a specific Seedance variant
     if (!createRes.ok && createRes.status === 400) {
       const firstErr = await createRes.text().catch(() => "");
-      if (/role|reference_image|first_frame|image_url|ratio/i.test(firstErr)) {
-        if (prevFrameDataUrl && primaryMode === "first_frame_and_refs") {
-          createRes = await submitTask(buildPayload("first_frame_only"));
-        } else if (refUrls.length > 0) {
+      if (
+        /role|reference|first\/last|first_frame|image_url|ratio|mixed/i.test(
+          firstErr
+        )
+      ) {
+        if (prevFrameDataUrl && primaryMode === "first_frame_only") {
+          createRes = await submitTask(buildPayload("first_frame_no_role"));
+        } else if (refUrls.length > 0 && primaryMode === "reference") {
           createRes = await submitTask(buildPayload("single_i2v"));
         } else {
           throw new Error(
