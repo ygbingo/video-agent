@@ -290,7 +290,9 @@ export async function runShotVideoStage(
   );
 
   for (const shot of targets) {
-    if (forceRegenerate) {
+    // Clear stale failed taskId so retrying a failed shot submits a brand-new Seedance task
+    // (only preserve taskId when resuming an interrupted queued/generating task)
+    if (forceRegenerate || shot.videoStatus === "failed") {
       shot.videoTaskId = undefined;
     }
     shot.videoStatus = "generating";

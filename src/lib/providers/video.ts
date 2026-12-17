@@ -103,6 +103,7 @@ function assembleSeedancePrompt(
     dialogueCue,
     shot.audioPrompt ? `【环境音效与音乐】${shot.audioPrompt}` : "",
     project.script?.visualBible ? `【全剧画风】${project.script.visualBible}` : "",
+    "【原创安全约束】完全原创虚构角色与原创现代场景，普通原创面孔（非任何现实明星或已有影视IP形象），道具与背景无任何品牌Logo、商标或画面印刷文字。",
   ]
     .filter(Boolean)
     .join("\n");
@@ -229,7 +230,7 @@ export async function generateShotVideo(
     return generateMockFfmpegShotVideo(project, episode, shot, dir);
   }
 
-  return generateArkSeedanceVideo(
+  return generateArkSeedanceVideoWithRetry(
     project,
     episode,
     shot,
@@ -239,13 +240,52 @@ export async function generateShotVideo(
   );
 }
 
-async function generateArkSeedanceVideo(
+async function generateArkSeedanceVideoWithRetry(
   project: DramaProject,
   episode: Episode,
   shot: ShotItem,
   settings: ProviderSettings,
   dir: string,
   onTaskCreated?: (taskId: string) => Promise<void>
+): Promise<ShotVideoResult> {
+  try {
+    return await generateArkSeedanceVideo(
+      project,
+      episode,
+      shot,
+      settings,
+      dir,
+      onTaskCreated,
+      false
+    );
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    // Seedance post-generation copyright filter occasionally false-positives on random seeds/faces;
+    // automatically clear failed taskId and retry once with a fresh seed & neutral framing cue
+    if (/copyright/i.test(msg)) {
+      const freshShot: ShotItem = { ...shot, videoTaskId: undefined };
+      return generateArkSeedanceVideo(
+        project,
+        episode,
+        freshShot,
+        settings,
+        dir,
+        onTaskCreated,
+        true
+      );
+    }
+    throw err;
+  }
+}
+
+async function generateArkSeedanceVideo(
+  project: DramaProject,
+  episode: Episode,
+  shot: ShotItem,
+  settings: ProviderSettings,
+  dir: string,
+  onTaskCreated?: (taskId: string) => Promise<void>,
+  safeRetry = false
 ): Promise<ShotVideoResult> {
   const apiKey =
     settings.arkVideoApiKey?.trim() || settings.arkApiKey?.trim() || "";
@@ -271,13 +311,16 @@ async function generateArkSeedanceVideo(
       shot,
       settings
     );
-    const prompt = assembleSeedancePrompt(
+    const basePrompt = assembleSeedancePrompt(
       project,
       episode,
       shot,
       project.characters,
       Boolean(prevFrameDataUrl)
     );
+    const prompt = safeRetry
+      ? `${basePrompt}\n【重绘要求】更换构图角度与随机人物长相，确保画面为100%原创无版权风险的日常影视画面，避免特写文字或任何品牌标志。`
+      : basePrompt;
     const refUrls = await resolveReferenceImageUrls(
       project,
       episode,
