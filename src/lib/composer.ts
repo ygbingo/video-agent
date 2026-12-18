@@ -58,6 +58,116 @@ function formatSrtTime(sec: number): string {
   )}`;
 }
 
+interface SpeechWindow {
+  startOffset: number;
+  endOffset: number;
+}
+
+/**
+ * Analyzes voice-band audio (250Hz–3000Hz) via FFmpeg silencedetect to find when
+ * spoken dialogue actually starts & ends inside a shot, avoiding premature subtitles
+ * during opening physical action / SFX.
+ */
+async function detectSpeechWindow(
+  absPath: string,
+  clipDuration: number
+): Promise<SpeechWindow> {
+  const fallback: SpeechWindow = {
+    startOffset: 0.15,
+    endOffset: Math.max(0.8, clipDuration - 0.12),
+  };
+
+  try {
+    const ffmpegBin = resolveFfmpegBin();
+    const { stderr } = await execFileAsync(
+      ffmpegBin,
+      [
+        "-i",
+        absPath,
+        "-af",
+        "highpass=f=250,lowpass=f=3000,silencedetect=noise=-26dB:d=0.25",
+        "-f",
+        "null",
+        "-",
+      ],
+      { timeout: 15000 }
+    );
+
+    const silences: Array<{ start: number; end: number }> = [];
+    let openStart: number | null = null;
+    for (const line of stderr.split("\n")) {
+      const mStart = /silence_start:\s*([0-9.]+)/.exec(line);
+      if (mStart) {
+        openStart = parseFloat(mStart[1]);
+        continue;
+      }
+      const mEnd = /silence_end:\s*([0-9.]+)/.exec(line);
+      if (mEnd) {
+        const end = parseFloat(mEnd[1]);
+        silences.push({ start: openStart ?? 0, end });
+        openStart = null;
+      }
+    }
+    if (openStart !== null) {
+      silences.push({ start: openStart, end: clipDuration });
+    }
+
+    if (silences.length === 0) return fallback;
+
+    // Invert silence intervals to get active voice-band sound segments
+    const active: Array<{ start: number; end: number }> = [];
+    let pos = 0;
+    for (const sil of silences) {
+      if (sil.start > pos + 0.05) {
+        active.push({ start: pos, end: Math.min(sil.start, clipDuration) });
+      }
+      pos = Math.max(pos, sil.end);
+    }
+    if (pos < clipDuration - 0.05) {
+      active.push({ start: pos, end: clipDuration });
+    }
+
+    if (active.length === 0) return fallback;
+
+    // Ignore ultra-short transient SFX hits (< 0.45s, e.g. watch smash/door slam) when real speech follows
+    const speechCandidates = active.filter((seg) => seg.end - seg.start >= 0.45);
+    const segments = speechCandidates.length > 0 ? speechCandidates : active;
+
+    // Merge nearby segments separated by short natural breathing pauses (<= 0.9s)
+    const merged: Array<{ start: number; end: number }> = [];
+    for (const seg of segments) {
+      const last = merged[merged.length - 1];
+      if (last && seg.start - last.end <= 0.9) {
+        last.end = seg.end;
+      } else {
+        merged.push({ ...seg });
+      }
+    }
+
+    // Choose the primary spoken block (prefer longest; slight preference for later span on near-ties)
+    let best = merged[0];
+    for (const cand of merged.slice(1)) {
+      const candLen = cand.end - cand.start;
+      const bestLen = best.end - best.start;
+      if (candLen > bestLen - 0.25) {
+        best = cand;
+      }
+    }
+
+    const startOffset = Math.max(0.1, best.start - 0.12);
+    const minEnd = Math.min(clipDuration - 0.06, startOffset + 1.4);
+    const endOffset = Math.min(
+      clipDuration - 0.06,
+      Math.max(minEnd, best.end + 0.1)
+    );
+
+    if (endOffset - startOffset < 0.6) return fallback;
+    return { startOffset, endOffset };
+  } catch {
+    return fallback;
+  }
+}
+
 function buildSrtContent(
   entries: Array<{ shot: ShotItem; start: number; end: number }>
 ): string {
@@ -71,8 +181,8 @@ function buildSrtContent(
         ? `${item.shot.speakerName}：`
         : "";
     blocks.push(
-      `${index}\n${formatSrtTime(item.start + 0.15)} --> ${formatSrtTime(
-        Math.max(item.start + 0.8, item.end - 0.15)
+      `${index}\n${formatSrtTime(item.start)} --> ${formatSrtTime(
+        Math.max(item.start + 0.6, item.end)
       )}\n${prefix}${line}\n`
     );
     index++;
@@ -91,8 +201,8 @@ function buildVttContent(
       item.shot.speakerName && item.shot.speakerName !== "旁白"
         ? `${item.shot.speakerName}：`
         : "";
-    const start = formatSrtTime(item.start + 0.15).replace(",", ".");
-    const end = formatSrtTime(Math.max(item.start + 0.8, item.end - 0.15)).replace(
+    const start = formatSrtTime(item.start).replace(",", ".");
+    const end = formatSrtTime(Math.max(item.start + 0.6, item.end)).replace(
       ",",
       "."
     );
@@ -135,6 +245,7 @@ export async function composeEpisodeVideo(
     shot: ShotItem;
     absPath: string;
     duration: number;
+    speechWindow: SpeechWindow;
   }> = [];
 
   try {
@@ -219,10 +330,12 @@ export async function composeEpisodeVideo(
 
       await execFileAsync(ffmpegBin, args, { timeout: 90000 });
       const normInfo = await probeVideo(normPath);
+      const speechWindow = await detectSpeechWindow(normPath, normInfo.duration);
       normalizedClips.push({
         shot,
         absPath: normPath,
         duration: normInfo.duration,
+        speechWindow,
       });
     }
 
@@ -326,15 +439,23 @@ export async function composeEpisodeVideo(
       );
     }
 
-    // 3. Build aligned SRT subtitle track
+    // 3. Build audio-aligned SRT & VTT subtitle tracks
     const subtitleEntries: Array<{ shot: ShotItem; start: number; end: number }> = [];
     let cursor = 0;
     for (let i = 0; i < normalizedClips.length; i++) {
       const clip = normalizedClips[i];
-      const start = i === 0 ? 0 : Math.max(0, cursor - fadeDur);
-      const end = start + clip.duration;
-      subtitleEntries.push({ shot: clip.shot, start, end });
-      cursor = end;
+      const clipStart = i === 0 ? 0 : Math.max(0, cursor - fadeDur);
+      const clipEnd = clipStart + clip.duration;
+      const cueStart = Math.min(
+        clipEnd - 0.4,
+        clipStart + clip.speechWindow.startOffset
+      );
+      const cueEnd = Math.min(
+        clipEnd - 0.05,
+        Math.max(cueStart + 0.6, clipStart + clip.speechWindow.endOffset)
+      );
+      subtitleEntries.push({ shot: clip.shot, start: cueStart, end: cueEnd });
+      cursor = clipEnd;
     }
 
     const srtContent = buildSrtContent(subtitleEntries);
@@ -407,8 +528,8 @@ export async function composeEpisodeVideo(
               .map((e) => ({
                 speaker: e.shot.speakerName,
                 text: e.shot.dialogue.trim(),
-                start: e.start + 0.15,
-                end: Math.max(e.start + 0.8, e.end - 0.15),
+                start: e.start,
+                end: Math.max(e.start + 0.6, e.end),
               })),
           });
         } catch {

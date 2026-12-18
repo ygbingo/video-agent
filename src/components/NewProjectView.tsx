@@ -66,7 +66,7 @@ export function NewProjectView({ onCreate, busy }: NewProjectViewProps) {
   const [visualStyle, setVisualStyle] = useState(PRESETS[0].visualStyle);
   const [aspectRatio, setAspectRatio] = useState<AspectRatio>("9:16");
   const [episodeCount, setEpisodeCount] = useState(3);
-  const [shotsPerEpisode, setShotsPerEpisode] = useState(4);
+  const [shotsPerEpisode, setShotsPerEpisode] = useState(5);
 
   const applyPreset = (preset: (typeof PRESETS)[number]) => {
     setTitle(preset.title);

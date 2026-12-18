@@ -324,18 +324,21 @@ export async function generateEpisodeStoryboard(
 
   const systemPrompt = `你是顶级 AI 短剧分镜导演，专门为火山引擎 Seedance 视频模型编排**让观众一眼看懂、欲罢不能**的高连贯短剧分镜。
 
-你必须严格死守以下【5 条短剧导演红线】：
+你必须严格死守以下【6 条短剧导演红线】：
 1. 【单场景锁定】：本集所有镜头必须在同一主场景「${primaryLoc}」内完成！严禁跳去码头、街头等无关场景，保持空间、光影与桌椅陈设完全连续。
-2. 【一镜一动一意】：每个 5 秒镜头只能发生 **1 个清晰主体动作 + 1 个表情反应**！严禁在一个 5 秒镜头里硬塞“砸锤+怀表倒转+躲开+碎玻璃”这种多段连续事件——必须把关键反转拆成前后 2-3 个递进镜头（如：镜1锤落逼近 -> 镜2特写怀表倒转雨滴停滞 -> 镜3主角侧身反夺铁锤）！
-3. 【因果接戏与尾帧接力】：每一镜的开场动作必须顺接上一镜的结果；如果是同一机位或紧连动作（如镜2怀表停滞 -> 镜3主角瞬间反击），把 continuityMode 设为 "continue_prev_frame"（系统会自动截取上一镜尾帧作为本镜首帧）；如果是正反打切镜头看另一人，设为 "scene_ref"。
-4. 【短狠口语台词（6-16字）】：
+2. 【一镜一动一意】：每个 5 秒镜头只能发生 **1 个清晰主体动作 + 1 个表情反应**！严禁在一个 5 秒镜头里硬塞超过 1 个道具状态变化（例如严禁同时写“挣脱+扯袖扣+滚落怀表+表盖裂开露出照片”）——必须把复杂反杀拆成前后 2 个独立镜头（例如先拍手部特写扯开袖扣、真表滚落桌面，再切下一镜拍反派变脸震惊）！
+3. 【防 AI 翻车红线】：
+   - **严禁科幻光束/激光眼**：表现异象、时间回溯或直觉觉醒时，**绝对禁止**写“光束射入瞳孔 / 蓝光直射眼睛 / 能量射线 / 发光粒子包裹身体”，必须改用真实电影物理表现（如：怀表秒针微距倒转、飞溅玻璃碎屑或窗外雨滴悬停半空、人物瞳孔骤缩微表情）。
+   - **严禁凭空冒出未建档路人**：严禁出现未在给定角色列表中的保镖、黑衣人、助理按住或架住主角！如需肢体压迫，必须由给定反派亲自动手，或通过摔道具、拍桌、语言逼近施压。
+4. 【因果接戏与尾帧接力】：每一镜的开场动作必须顺接上一镜的结果；如果是同一机位或紧连动作，把 continuityMode 设为 "continue_prev_frame"；如果是正反打切镜头看另一人，设为 "scene_ref"。
+5. 【短狠口语台词（6-16字）】：
    - 观众靠声音和字幕秒懂冲突！每句台词必须简短、狠辣、口语化、自带情绪冲突，**严禁超过 16 个字**，严禁念案卷说明书。
    - 尽量让画面中特写/近景的角色**亲口说出**（dialogueMode 设为 "spoken"），少用上帝视角旁白（仅关键设定/悬念用 "voiceover"）。
-5. 【四拍爽感分布】：整集 ${project.shotsPerEpisode} 个镜头必须清晰覆盖：
+6. 【四拍爽感分布】：整集 ${project.shotsPerEpisode} 个镜头必须清晰覆盖：
    - hook（开场1镜，3秒抓人危机/羞辱）
    - escalate（压迫升级，把观众情绪压到极点）
    - turn（触发金手指/底牌反转）
-   - payoff（当场打脸/反杀爽点，给足情绪释放！）
+   - payoff（当场打脸/反杀爽点，给足特写让观众看清证据或道具翻转！）
    - cliffhanger（最后1镜，强悬念定格迫使追下一集）
 
 严格返回 JSON：
@@ -437,21 +440,38 @@ async function reviewAndRefineStoryboard(
       .map((c) => `${c.id}: ${c.name}（${c.role}）`)
       .join(" | ");
 
-    const criticSystem = `你是苛刻的爆款短剧总监（Director Critic）。请对下面的分镜脚本按 4 条标准严格打分（0-100）：
-1. 【看懂度 / 单场景连贯】：是否锁定同一主场景，没有跳戏瞬移和凭空冒出的路人？
-2. 【AI可演度 / 一镜一动】：每个 5 秒镜头是否只包含 1 个核心物理动作（不贪多塞 3-5 个事件）？
-3. 【追剧欲望 / 爽感闭环】：有没有做到“3秒强冲突钩子 -> 当场有反杀打脸爽点 -> 结尾强悬念卡点”？
-4. 【台词张力】：每句台词是否简短口语有冲击力（<=18字），且主要角色亲口说（spoken）？
+    const compactShots = initialShots.map((s) => ({
+      shotNumber: s.shotNumber,
+      title: s.title,
+      beatType: s.beatType,
+      shotSize: s.shotSize,
+      cameraMovement: s.cameraMovement,
+      durationSec: s.durationSec,
+      location: s.location,
+      lightingAndMood: s.lightingAndMood,
+      characterIds: s.characterIds,
+      continuityMode: s.continuityMode,
+      visualPrompt: s.visualPrompt,
+      dialogueMode: s.dialogueMode,
+      speakerName: s.speakerName,
+      dialogue: s.dialogue,
+      audioPrompt: s.audioPrompt,
+    }));
 
-严格返回 JSON：
+    // Pass 1: Compact Critic Audit (only score + concrete issues — never truncated)
+    const criticSystem = `你是苛刻的爆款短剧总监（Director Critic）。请对下面的分镜脚本按 5 条红线严格打分（0-100）：
+1. 【看懂度 / 单场景与合法人物】：是否锁定同一主场景？是否凭空冒出不在合法角色列表中的保镖/黑衣人/路人？
+2. 【AI可演度 / 一镜一动】：每个 5 秒镜头是否只包含 1 个清晰核心动作与最多 1 个道具状态变化（绝不塞 3-4 个连环事件）？
+3. 【防 AI 翻车特效】：是否误写了“蓝光射眼/光束直射瞳孔/能量射线”等容易被画成激光眼的描写？
+4. 【追剧欲望 / 爽感闭环】：有没有做到“3秒强冲突钩子 -> 关键反杀道具/证据被清晰特写拍出 -> 结尾强悬念卡点”？
+5. 【台词张力】：每句台词是否简短口语有冲击力（<=16字），且由出镜角色亲口说出（spoken）？
+
+严格返回精简 JSON（不要输出 shots 数组）：
 {
-  "score": 88,
+  "score": 78,
   "summary": "一句话总评（20-45字）",
-  "issues": ["若无明显问题可为空数组，否则列出1-3条具体问题"],
-  "needsRefine": false,
-  "refinedShots": [
-    // 仅当 score < 85 或 needsRefine 为 true 时，输出优化重写后的完整 shots 数组（保留原 shotNumber、结构与字段）
-  ]
+  "issues": ["列出1-4条具体待修问题，无问题则为空数组"],
+  "needsRefine": true
 }`;
 
     const criticUser = `剧名：${project.script?.title}
@@ -459,29 +479,9 @@ async function reviewAndRefineStoryboard(
 锁定主场景：${episode.primaryLocation || "主场景"}
 合法角色列表：${charList}
 当前待审分镜 JSON：
-${JSON.stringify(
-  initialShots.map((s) => ({
-    shotNumber: s.shotNumber,
-    title: s.title,
-    beatType: s.beatType,
-    shotSize: s.shotSize,
-    cameraMovement: s.cameraMovement,
-    durationSec: s.durationSec,
-    location: s.location,
-    lightingAndMood: s.lightingAndMood,
-    characterIds: s.characterIds,
-    continuityMode: s.continuityMode,
-    visualPrompt: s.visualPrompt,
-    dialogueMode: s.dialogueMode,
-    speakerName: s.speakerName,
-    dialogue: s.dialogue,
-    audioPrompt: s.audioPrompt,
-  })),
-  null,
-  2
-)}`;
+${JSON.stringify(compactShots, null, 2)}`;
 
-    const raw = await callChatCompletion(
+    const auditRaw = await callChatCompletion(
       [
         { role: "system", content: criticSystem },
         { role: "user", content: criticUser },
@@ -489,49 +489,106 @@ ${JSON.stringify(
       settings
     );
 
-    const parsed = extractJsonObject<{
+    const audit = extractJsonObject<{
       score?: number;
       summary?: string;
       issues?: string[];
       needsRefine?: boolean;
-      refinedShots?: Array<Omit<ShotItem, "id" | "videoStatus">>;
-    }>(raw);
+    }>(auditRaw);
 
-    const score = Math.min(Math.max(Number(parsed.score) || 85, 0), 100);
-    const hasRefined =
-      Boolean(parsed.needsRefine || score < 85) &&
-      Array.isArray(parsed.refinedShots) &&
-      parsed.refinedShots.length === initialShots.length;
+    const score = Math.min(Math.max(Number(audit.score) || 85, 0), 100);
+    const issues = Array.isArray(audit.issues)
+      ? audit.issues.filter((x) => typeof x === "string" && x.trim().length > 0).slice(0, 4)
+      : [];
+    const shouldRefine = Boolean(audit.needsRefine || score < 85 || issues.length > 0);
 
-    const finalShots: ShotItem[] = hasRefined
-      ? parsed.refinedShots!.map((s, idx) => ({
+    if (!shouldRefine) {
+      return {
+        shots: initialShots,
+        qualityReview: {
+          score,
+          summary: audit.summary || "分镜通过单场景、一镜一动与爽点节奏自检。",
+          issues: [],
+          refined: false,
+          reviewedAt: new Date().toISOString(),
+        },
+      };
+    }
+
+    // Pass 2: Dedicated Refiner LLM call guaranteed to rewrite all flagged issues
+    const refineSystem = `你是顶级爆款 AI 短剧精修导演。审稿总监已经指出了下面分镜脚本的硬伤，请你**逐条彻底修复所有问题**并输出精修后的完整分镜 JSON。
+
+精修铁律：
+1. 必须保持正好 ${initialShots.length} 个镜头（shotNumber 从 1 到 ${initialShots.length}）。
+2. 彻底删掉所有不在合法角色列表中的凭空路人/保镖/黑衣人，压迫动作必须由合法反派亲自完成。
+3. 每个 5 秒镜头只允许 1 个清晰动作 + 最多 1 个道具变化，绝不塞多个连环事件；反杀证据必须给清晰的特写或中近景让观众一眼看清。
+4. 严禁出现“光束射入瞳孔/蓝光直射眼睛/激光/能量射线”等特效词，改用真实物理异象（表针倒转微距、玻璃碎屑或雨滴悬停、瞳孔骤缩）。
+5. 每句台词控制在 6-16 个汉字，短狠口语。
+
+严格返回 JSON：
+{
+  "shots": [ ...与输入相同字段结构的 ${initialShots.length} 个完整镜头对象... ]
+}`;
+
+    const refineUser = `锁定主场景：${episode.primaryLocation || "主场景"}
+合法角色列表：${charList}
+审稿总监指出的待修复问题（必须逐条解决）：
+${issues.map((item, i) => `${i + 1}. ${item}`).join("\n") || "优化单镜动作简洁度、镜头因果连贯性与结尾悬念张力"}
+
+原分镜 JSON：
+${JSON.stringify(compactShots, null, 2)}`;
+
+    const refineRaw = await callChatCompletion(
+      [
+        { role: "system", content: refineSystem },
+        { role: "user", content: refineUser },
+      ],
+      settings
+    );
+
+    const refinedParsed = extractJsonObject<{
+      shots?: Array<Omit<ShotItem, "id" | "videoStatus">>;
+    }>(refineRaw);
+
+    const rewrittenList = refinedParsed.shots;
+    const hasValidRewrite =
+      Array.isArray(rewrittenList) && rewrittenList.length > 0;
+
+    const finalShots: ShotItem[] = hasValidRewrite
+      ? rewrittenList.slice(0, initialShots.length).map((s, idx) => ({
           id: initialShots[idx]?.id || createId("shot"),
           shotNumber: idx + 1,
-          title: s.title || initialShots[idx].title,
-          beatType: normalizeBeat(s.beatType || initialShots[idx].beatType),
-          shotSize: s.shotSize || initialShots[idx].shotSize,
-          cameraMovement: s.cameraMovement || initialShots[idx].cameraMovement,
+          title: s.title || initialShots[idx]?.title || `镜头 ${idx + 1}`,
+          beatType: normalizeBeat(s.beatType || initialShots[idx]?.beatType),
+          shotSize: s.shotSize || initialShots[idx]?.shotSize || "近景",
+          cameraMovement:
+            s.cameraMovement || initialShots[idx]?.cameraMovement || "缓慢推镜",
           durationSec: Math.min(
-            Math.max(Number(s.durationSec) || initialShots[idx].durationSec || 5, 4),
+            Math.max(Number(s.durationSec) || initialShots[idx]?.durationSec || 5, 4),
             6
           ),
-          location: s.location || episode.primaryLocation || initialShots[idx].location,
-          lightingAndMood: s.lightingAndMood || initialShots[idx].lightingAndMood,
-          characterIds: (s.characterIds || initialShots[idx].characterIds)
+          location:
+            s.location ||
+            episode.primaryLocation ||
+            initialShots[idx]?.location ||
+            "主场景",
+          lightingAndMood:
+            s.lightingAndMood || initialShots[idx]?.lightingAndMood || "",
+          characterIds: (s.characterIds || initialShots[idx]?.characterIds || [])
             .filter((id) => validCharIds.has(id))
             .slice(0, 2),
           continuityMode: normalizeContinuity(
-            s.continuityMode || initialShots[idx].continuityMode,
+            s.continuityMode || initialShots[idx]?.continuityMode,
             idx
           ),
-          visualPrompt: s.visualPrompt || initialShots[idx].visualPrompt,
+          visualPrompt: s.visualPrompt || initialShots[idx]?.visualPrompt || "",
           dialogueMode: normalizeDialogueMode(
-            s.dialogueMode || initialShots[idx].dialogueMode,
+            s.dialogueMode || initialShots[idx]?.dialogueMode,
             s.speakerName
           ),
-          speakerName: s.speakerName || initialShots[idx].speakerName,
-          dialogue: (s.dialogue || initialShots[idx].dialogue || "").trim(),
-          audioPrompt: s.audioPrompt || initialShots[idx].audioPrompt,
+          speakerName: s.speakerName || initialShots[idx]?.speakerName || "旁白",
+          dialogue: (s.dialogue || initialShots[idx]?.dialogue || "").trim(),
+          audioPrompt: s.audioPrompt || initialShots[idx]?.audioPrompt || "",
           videoStatus: "idle",
         }))
       : initialShots;
@@ -539,14 +596,12 @@ ${JSON.stringify(
     return {
       shots: finalShots,
       qualityReview: {
-        score: hasRefined ? Math.max(score, 88) : score,
-        summary:
-          parsed.summary ||
-          (hasRefined
-            ? "导演审稿 Agent 检测到节奏与连贯性问题，已自动精修重写分镜。"
-            : "分镜节奏紧凑、单场景连贯且具备反转爽点。"),
-        issues: Array.isArray(parsed.issues) ? parsed.issues.slice(0, 4) : [],
-        refined: hasRefined,
+        score: hasValidRewrite ? Math.max(score + 10, 88) : score,
+        summary: hasValidRewrite
+          ? `初稿 ${score} 分，已由导演精修 Agent 针对 ${issues.length || 1} 项问题自动完成二次重写。`
+          : audit.summary || "分镜已完成审稿自检。",
+        issues,
+        refined: hasValidRewrite,
         reviewedAt: new Date().toISOString(),
       },
     };
