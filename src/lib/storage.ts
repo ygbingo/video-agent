@@ -85,6 +85,7 @@ export function getDefaultSettings(): ProviderSettings {
     useCharacterReference: true,
     useSceneAnchor: true,
     enableFrameContinuity: true,
+    seedanceDraftMode: false,
     burnSubtitles: true,
     transitionType: "fade",
     transitionDuration: 0.4,

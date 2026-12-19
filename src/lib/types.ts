@@ -39,6 +39,7 @@ export interface ProviderSettings {
   useCharacterReference: boolean;
   useSceneAnchor: boolean;
   enableFrameContinuity: boolean;
+  seedanceDraftMode: boolean;
   burnSubtitles: boolean;
   transitionType: "none" | "fade";
   transitionDuration: number;
@@ -93,6 +94,7 @@ export interface ShotItem {
   lightingAndMood: string;
   characterIds: string[];
   visualPrompt: string; // Rich visual description for Seedance
+  seedancePrompt?: string; // Motion/camera-optimized S-A-C-S + timeline prompt for Seedance 2.5
   dialogue: string; // Spoken line or narration
   dialogueMode?: DialogueMode; // spoken: 开口口型同步 | voiceover: 画外旁白 | silent: 纯动作
   continuityMode?: ContinuityMode; // continue_prev_frame: 截取上一镜尾帧作为首帧接力
@@ -102,6 +104,7 @@ export interface ShotItem {
   videoTaskId?: string; // Volcengine Ark task id for resumable polling
   videoUrl?: string; // Frontend playable URL /api/assets/...
   remoteVideoUrl?: string;
+  lastFrameUrl?: string; // Official Volcengine cloud last_frame_url returned by return_last_frame: true
   localVideoPath?: string;
   ttsAudioPath?: string;
   videoError?: string;

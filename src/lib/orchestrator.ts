@@ -8,6 +8,7 @@ import {
   generateEpisodesOutline,
   generateEpisodeStoryboard,
   generateScriptAndCharacters,
+  optimizeShotPromptForSeedance,
 } from "./providers/llm";
 import {
   generateCharacterImage,
@@ -249,6 +250,58 @@ export async function runStoryboardStage(
   return saveProject(project);
 }
 
+export async function runOptimizePromptsStage(
+  projectId: string,
+  episodeId?: string,
+  shotId?: string
+): Promise<DramaProject> {
+  const project = await requireProject(projectId);
+  const settings = await loadSettings();
+
+  const episode =
+    project.episodes.find((e) => e.id === (episodeId || project.activeEpisodeId)) ||
+    project.episodes[0];
+  if (!episode) {
+    throw new Error("未找到指定分集");
+  }
+
+  const targets = shotId
+    ? episode.shots.filter((s) => s.id === shotId)
+    : episode.shots;
+  if (targets.length === 0) {
+    throw new Error("当前分集没有可优化的镜头，请先拆解分镜。");
+  }
+
+  appendLog(
+    project,
+    "storyboard",
+    "info",
+    shotId
+      ? `正在为镜头 #${targets[0].shotNumber} 优化 Seedance 运镜与动作时间轴 Prompt`
+      : `正在批量为第 ${episode.episodeNumber} 集 ${targets.length} 个镜头优化 Seedance 运镜与动作时间轴 Prompt`
+  );
+  await saveProject(project);
+
+  for (const shot of targets) {
+    const optimized = await optimizeShotPromptForSeedance(
+      project,
+      episode,
+      shot,
+      settings
+    );
+    shot.seedancePrompt = optimized;
+    appendLog(
+      project,
+      "storyboard",
+      "success",
+      `镜头 #${shot.shotNumber}「${shot.title}」Seedance 运镜与动作时间轴 Prompt 已生成`
+    );
+    await saveProject(project);
+  }
+
+  return saveProject(project);
+}
+
 export async function runShotVideoStage(
   projectId: string,
   episodeId: string,
@@ -324,6 +377,7 @@ export async function runShotVideoStage(
       shot.localVideoPath = result.localVideoPath;
       shot.videoUrl = result.videoUrl;
       shot.remoteVideoUrl = result.remoteVideoUrl;
+      shot.lastFrameUrl = result.lastFrameUrl;
       shot.videoTaskId = result.videoTaskId;
       shot.videoError = undefined;
       shot.updatedAt = new Date().toISOString();

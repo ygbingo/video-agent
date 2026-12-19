@@ -620,6 +620,80 @@ ${JSON.stringify(compactShots, null, 2)}`;
 }
 
 // ============================================================================
+// Seedance 2.5 Official Motion & Camera Prompt Optimizer (S-A-C-S + Timeline)
+// ============================================================================
+
+export async function optimizeShotPromptForSeedance(
+  project: DramaProject,
+  episode: Episode,
+  shot: ShotItem,
+  settings: ProviderSettings
+): Promise<string> {
+  const involved = project.characters
+    .filter((c) => shot.characterIds.includes(c.id))
+    .map((c) => `${c.name}（${c.role}）`)
+    .join("、");
+
+  const dur = Math.min(Math.max(Math.round(shot.durationSec || 5), 4), 12);
+  const isLongMultiCut = dur >= 8;
+
+  if (settings.llmProvider === "mock") {
+    const mid = Math.floor(dur / 2);
+    return `[0-${mid}s] ${shot.cameraMovement}，${involved || "主角"}快速起手发力：${shot.visualPrompt}，衣摆与头发随爆发气流剧烈甩动，动态模糊明显。\n[${mid}-${dur}s] 急速推近特写捕捉物理碰撞瞬间与冲击波扩散，动作连贯流畅、打击感扎实、无肢体扭曲、无穿模。`;
+  }
+
+  const systemPrompt = `你是火山引擎 Seedance 2.5 官方级动作导演与运镜 Prompt 专家。你的唯一任务是把分镜描述改写成**运动丝滑、打击感炸裂、运镜具电影张力**的 Seedance 专属动态提示词。
+
+必须严格遵守以下 Seedance 2.5 实战法则：
+1. 【删除静态海报堆砌】：不要重复描写参考图里已经有的静态服装、脸型、配饰细节（静态词越多越容易锁死成“摆拍僵硬画面”），用角色名指代即可，把 85% 字数全押在**「起手 → 加速发力 → 碰撞物理反馈 → 余波」**的连续动词链与运镜轨迹上！
+2. 【强制时间戳分段写法】：
+   ${
+     isLongMultiCut
+       ? `本镜头时长 ${dur} 秒，请使用「多镜头快切 + 时间戳」格式（拆成 3 个紧连时间段，如 [0-3s] 镜头A... [3-7s] 镜头B... [7-${dur}s] 镜头C...），在一次生成内打出流畅高速连招与正反打切镜！`
+       : `本镜头时长 ${dur} 秒，请拆成 2 个紧连时间段（如 [0-2s] 起手预备与运镜轨迹 -> [2-${dur}s] 爆发命中、物理碰撞反馈与收势），动作连贯一气呵成。`
+   }
+3. 【专业电影运镜词汇】：明确写出具体机位运动与速率（如：低角度高速跟拍、急速推镜、360度环绕运镜、手持微震颤、希区柯克变焦、固定机位三脚架拍摄），绝不写空泛的“炫酷运镜”。
+4. 【物理碰撞与力量感】：加入具体的动势与物理反馈（衣袍剧烈翻飞、冲击气浪掀起碎石尘雾、火花四溅、受力回弹、高速残影与电影级动态模糊），结尾附上简洁稳定性约束（动作连贯顺滑、骨骼自然、无穿模无卡顿）。
+5. 【版权与特效安全】：绝不出现受版权保护的现代动漫商标词，绝不写“光束射入眼底/激光眼”。
+
+严格返回 JSON：
+{
+  "seedancePrompt": "优化后的 Seedance 专属动态与运镜提示词（120-260字，纯中文分段时间轴格式）"
+}`;
+
+  const userPrompt = `项目画风：${project.visualStyle}（${project.aspectRatio}）
+主场景：${shot.location || episode.primaryLocation || "主场景"}
+出镜角色：${involved || "主角"}
+镜头时长：${dur} 秒
+原始景别与运镜：${shot.shotSize} / ${shot.cameraMovement}
+衔接模式：${
+    shot.continuityMode === "continue_prev_frame"
+      ? "顺接上一镜尾帧继续连贯动作"
+      : "独立机位（已挂载人物与主场景参考图）"
+  }
+原始分镜画面描述：${shot.visualPrompt}
+光影氛围：${shot.lightingAndMood}
+台词：${shot.dialogue ? `${shot.speakerName || ""}：“${shot.dialogue}”` : "无"}
+
+请输出专为 Seedance 2.5 优化的高流畅度动作与运镜时间轴提示词。`;
+
+  const raw = await callChatCompletion(
+    [
+      { role: "system", content: systemPrompt },
+      { role: "user", content: userPrompt },
+    ],
+    settings
+  );
+
+  const parsed = extractJsonObject<{ seedancePrompt?: string }>(raw);
+  const optimized = parsed.seedancePrompt?.trim();
+  if (!optimized) {
+    throw new Error("运镜 Prompt 优化返回为空，请重试。");
+  }
+  return optimized;
+}
+
+// ============================================================================
 // Rich Context-Aware Mock Generator (Single-Scene 4-Beat Short Drama Engine)
 // ============================================================================
 

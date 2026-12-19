@@ -17,6 +17,7 @@ interface VideosStageProps {
   activeEpisode: Episode | undefined;
   busyAction: string | null;
   videoProvider: "mock" | "ark";
+  seedanceDraftMode?: boolean;
   onSelectEpisode: (episodeId: string) => void;
   onGenerateScene: (episodeId: string) => Promise<void>;
   onGenerateVideos: (
@@ -32,6 +33,7 @@ export function VideosStage({
   activeEpisode,
   busyAction,
   videoProvider,
+  seedanceDraftMode,
   onSelectEpisode,
   onGenerateScene,
   onGenerateVideos,
@@ -45,9 +47,16 @@ export function VideosStage({
     <div className="space-y-5 animate-stage-enter">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <div className="text-xs font-mono-code tracking-wider text-[#E5A03C] uppercase">
-            STAGE 05 · SHOT VIDEO GENERATION (
-            {videoProvider === "ark" ? "VOLCENGINE SEEDANCE" : "FFMPEG MOCK PREVIEW"})
+          <div className="flex flex-wrap items-center gap-2 text-xs font-mono-code tracking-wider text-[#E5A03C] uppercase">
+            <span>
+              STAGE 05 · SHOT VIDEO GENERATION (
+              {videoProvider === "ark" ? "VOLCENGINE SEEDANCE" : "FFMPEG MOCK PREVIEW"})
+            </span>
+            {videoProvider === "ark" && seedanceDraftMode && (
+              <span className="rounded bg-[#E5A03C]/20 px-2 py-0.5 text-[10px] font-semibold text-[#FDE68A]">
+                480P 草稿试拍模式
+              </span>
+            )}
           </div>
           <h2 className="mt-0.5 text-xl font-semibold text-white">
             分段视频生成与单镜头审片重绘

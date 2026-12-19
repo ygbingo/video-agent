@@ -14,6 +14,7 @@ import {
   ShieldCheck,
   Sparkles,
   Trash2,
+  Wand2,
 } from "lucide-react";
 import type {
   ContinuityMode,
@@ -31,6 +32,7 @@ interface StoryboardStageProps {
   onSelectEpisode: (episodeId: string) => void;
   onGenerateScene: (episodeId: string) => Promise<void>;
   onGenerateStoryboard: (episodeId: string) => Promise<void>;
+  onOptimizePrompts: (episodeId: string, shotId?: string) => Promise<void>;
   onSaveProject: (patch: Partial<DramaProject>, logMsg?: string) => Promise<void>;
   onGoNext: () => void;
 }
@@ -53,6 +55,7 @@ export function StoryboardStage({
   onSelectEpisode,
   onGenerateScene,
   onGenerateStoryboard,
+  onOptimizePrompts,
   onSaveProject,
   onGoNext,
 }: StoryboardStageProps) {
@@ -199,6 +202,24 @@ export function StoryboardStage({
                 >
                   <Save className="h-3.5 w-3.5 text-[#E5A03C]" />
                   保存分镜
+                </button>
+              )}
+              {shots.length > 0 && (
+                <button
+                  type="button"
+                  disabled={Boolean(busyAction)}
+                  onClick={async () => {
+                    if (dirty) await handleSave();
+                    await onOptimizePrompts(activeEpisode.id);
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-[#1D2230] px-3.5 py-2 text-xs font-medium text-[#93C5FD] ring-1 ring-[#60A5FA]/35 hover:bg-[#252C3F] disabled:opacity-50"
+                >
+                  {busyAction === "optimize_prompts" ? (
+                    <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Wand2 className="h-3.5 w-3.5" />
+                  )}
+                  一键优化运镜 Prompt
                 </button>
               )}
               <button
@@ -476,15 +497,34 @@ export function StoryboardStage({
                       }
                       className="rounded-lg bg-[#0D0F15] px-2 py-1 text-xs font-mono-code text-[#E5A03C] ring-1 ring-white/8 outline-none"
                     >
-                      {[4, 5, 6].map((sec) => (
+                      {[4, 5, 6, 8, 10, 12].map((sec) => (
                         <option key={sec} value={sec}>
-                          {sec}s
+                          {sec >= 8 ? `${sec}s 连招长镜` : `${sec}s`}
                         </option>
                       ))}
                     </select>
                   </div>
 
                   <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={Boolean(busyAction)}
+                      onClick={async () => {
+                        if (dirty) await handleSave();
+                        if (activeEpisode) {
+                          await onOptimizePrompts(activeEpisode.id, shot.id);
+                        }
+                      }}
+                      title="按 Seedance 2.5 官方时间戳与运镜公式改写本镜头动作 Prompt（去静态摆拍感）"
+                      className="inline-flex items-center gap-1 rounded-lg bg-[#1A2030] px-2.5 py-1 text-[11px] text-[#93C5FD] ring-1 ring-[#60A5FA]/35 hover:bg-[#232B42] disabled:opacity-45"
+                    >
+                      {busyAction === `opt:${shot.id}` ? (
+                        <RefreshCw className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <Wand2 className="h-3 w-3" />
+                      )}
+                      {shot.seedancePrompt ? "重优化运镜" : "优化运镜"}
+                    </button>
                     {idx > 0 && (
                       <button
                         type="button"
@@ -550,18 +590,48 @@ export function StoryboardStage({
 
                 {/* Visual Prompt + Dialogue */}
                 <div className="grid gap-3 lg:grid-cols-3">
-                  <div className="lg:col-span-2">
-                    <label className="mb-1 block text-[11px] text-[#9CA3AF]">
-                      Seedance 单镜画面动作提示词（一镜一动一意）
-                    </label>
-                    <textarea
-                      rows={3}
-                      value={shot.visualPrompt}
-                      onChange={(e) =>
-                        updateShot(shot.id, { visualPrompt: e.target.value })
-                      }
-                      className="w-full resize-none rounded-xl bg-[#0D0F15] p-3 text-xs leading-relaxed text-[#E2E8F0] ring-1 ring-white/8 outline-none focus:ring-[#E5A03C]"
-                    />
+                  <div className="space-y-2.5 lg:col-span-2">
+                    <div>
+                      <label className="mb-1 block text-[11px] text-[#9CA3AF]">
+                        分镜画面动作描述
+                      </label>
+                      <textarea
+                        rows={3}
+                        value={shot.visualPrompt}
+                        onChange={(e) =>
+                          updateShot(shot.id, { visualPrompt: e.target.value })
+                        }
+                        className="w-full resize-none rounded-xl bg-[#0D0F15] p-3 text-xs leading-relaxed text-[#E2E8F0] ring-1 ring-white/8 outline-none focus:ring-[#E5A03C]"
+                      />
+                    </div>
+                    {shot.seedancePrompt && (
+                      <div>
+                        <label className="mb-1 flex items-center justify-between text-[11px] text-[#93C5FD]">
+                          <span>
+                            ✨ Seedance 2.5 专属运镜与时间轴 Prompt（生视频时优先使用）
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              updateShot(shot.id, { seedancePrompt: "" })
+                            }
+                            className="text-[10px] text-[#6B7280] hover:text-[#F87171]"
+                          >
+                            清除恢复默认
+                          </button>
+                        </label>
+                        <textarea
+                          rows={3}
+                          value={shot.seedancePrompt}
+                          onChange={(e) =>
+                            updateShot(shot.id, {
+                              seedancePrompt: e.target.value,
+                            })
+                          }
+                          className="w-full resize-none rounded-xl bg-[#0D1322] p-3 text-xs leading-relaxed text-[#DBEAFE] ring-1 ring-[#60A5FA]/35 outline-none focus:ring-[#60A5FA]"
+                        />
+                      </div>
+                    )}
                   </div>
 
                   <div className="space-y-2.5">

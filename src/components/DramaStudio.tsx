@@ -72,6 +72,7 @@ const DEFAULT_CLIENT_SETTINGS: ClientSettings = {
   useCharacterReference: true,
   useSceneAnchor: true,
   enableFrameContinuity: true,
+  seedanceDraftMode: false,
   burnSubtitles: true,
   transitionType: "fade",
   transitionDuration: 0.4,
@@ -207,6 +208,7 @@ export function DramaStudio() {
         | "episodes"
         | "scene"
         | "storyboard"
+        | "optimize_prompts"
         | "videos"
         | "compose"
         | "auto";
@@ -656,6 +658,13 @@ export function DramaStudio() {
                         "storyboard"
                       )
                     }
+                    onOptimizePrompts={(episodeId, shotId) =>
+                      runAction(
+                        project.id,
+                        { action: "optimize_prompts", episodeId, shotId },
+                        shotId ? `opt:${shotId}` : "optimize_prompts"
+                      )
+                    }
                     onSaveProject={handleSaveProject}
                     onGoNext={() => setActiveStage("videos")}
                   />
@@ -667,6 +676,7 @@ export function DramaStudio() {
                     activeEpisode={activeEpisode}
                     busyAction={busyAction}
                     videoProvider={settings.videoProvider}
+                    seedanceDraftMode={Boolean(settings.seedanceDraftMode)}
                     onSelectEpisode={(episodeId) =>
                       handleSaveProject({ activeEpisodeId: episodeId })
                     }

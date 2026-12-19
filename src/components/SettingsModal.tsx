@@ -484,6 +484,19 @@ export function SettingsModal({
               />
               <span>开启 Seedance 原生音效/中文人声</span>
             </label>
+            <label className="flex cursor-pointer items-center gap-2">
+              <input
+                type="checkbox"
+                checked={Boolean(form.seedanceDraftMode)}
+                onChange={(e) =>
+                  setForm({ ...form, seedanceDraftMode: e.target.checked })
+                }
+                className="accent-[#E5A03C]"
+              />
+              <span className="text-[#FDE68A]">
+                480P 草稿试拍模式（draft: true · 低成本验运镜流畅度）
+              </span>
+            </label>
           </div>
         </div>
 

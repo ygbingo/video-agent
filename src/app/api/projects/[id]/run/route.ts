@@ -5,6 +5,7 @@ import {
   runCharacterImageStage,
   runComposeStage,
   runEpisodesStage,
+  runOptimizePromptsStage,
   runSceneImageStage,
   runScriptStage,
   runShotVideoStage,
@@ -21,6 +22,7 @@ const runSchema = z.object({
     "episodes",
     "scene",
     "storyboard",
+    "optimize_prompts",
     "videos",
     "compose",
     "auto",
@@ -56,6 +58,13 @@ export async function POST(
         break;
       case "storyboard":
         project = await runStoryboardStage(id, parsed.episodeId);
+        break;
+      case "optimize_prompts":
+        project = await runOptimizePromptsStage(
+          id,
+          parsed.episodeId,
+          parsed.shotId
+        );
         break;
       case "videos":
         project = await runShotVideoStage(

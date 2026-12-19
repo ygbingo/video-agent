@@ -18,6 +18,7 @@ export interface ShotVideoResult {
   localVideoPath: string;
   videoUrl: string;
   remoteVideoUrl?: string;
+  lastFrameUrl?: string;
   videoTaskId?: string;
 }
 
@@ -66,12 +67,22 @@ function assembleSeedancePrompt(
   episode: Episode,
   shot: ShotItem,
   characters: CharacterProfile[],
-  hasPrevFrame: boolean
+  hasPrevFrame: boolean,
+  hasReferenceImages: boolean
 ): string {
   const involved = characters.filter((c) => shot.characterIds.includes(c.id));
-  const charDesc = involved
-    .map((c) => `${c.name}（${c.appearancePrompt}）`)
-    .join("；");
+  const charNames = involved.map((c) => c.name).join("、");
+  // Official Seedance best practice: when reference images / first_frame are supplied,
+  // avoid repeating 200+ chars of static appearance prose (which locks the model into stiff poster poses).
+  // Keep 85% of the prompt focused on dynamic action trajectory, camera movement, and physics!
+  const charDesc =
+    hasPrevFrame || hasReferenceImages
+      ? charNames
+        ? `画面主体为参考图中的${charNames}，严格保持参考图人物外观与服装一致，全身肢体自由舒展、动作连贯流畅。`
+        : ""
+      : involved
+          .map((c) => `${c.name}（${c.appearancePrompt}）`)
+          .join("；");
 
   const dialogueMode =
     shot.dialogueMode ||
@@ -80,30 +91,35 @@ function assembleSeedancePrompt(
   let dialogueCue = "";
   if (shot.dialogue?.trim()) {
     if (dialogueMode === "spoken") {
-      dialogueCue = `【中文人声台词（角色必须清晰开口说出，口型与表情同步）】${
+      dialogueCue = `【中文人声台词（口型同步）】${
         shot.speakerName || "主角"
-      }情绪饱满且咬字清晰地开口说中文：“${shot.dialogue.trim()}”。人声清晰靠前，背景音效适度压低不盖过台词。`;
+      }情绪饱满且清晰说出中文：“${shot.dialogue.trim()}”。人声靠前清晰。`;
     } else if (dialogueMode === "voiceover") {
-      dialogueCue = `【中文画外旁白】画面中人物不开口，配沉稳克制的中文画外音旁白：“${shot.dialogue.trim()}”。`;
+      dialogueCue = `【中文画外旁白】人物不开口，配沉稳清晰的中文旁白：“${shot.dialogue.trim()}”。`;
     }
   }
 
   const continuityCue = hasPrevFrame
-    ? "【首帧无缝接力】严格顺接首帧画面的人物姿态、服装、道具位置与环境光线自然延续动作，严禁跳切或换场景。"
-    : `【统一场景空间】锁定在「${
-        shot.location || episode.primaryLocation || "主场景"
-      }」，保持与参考场景图完全一致的陈设、色调与光影。`;
+    ? "【首帧无缝接力】动作严格顺接首帧姿态与空间光线自然延续发力，不跳切、不僵硬停顿。"
+    : `【场景空间】「${shot.location || episode.primaryLocation || "主场景"}」，保持与参考场景一致的光影与材质。`;
+
+  const coreMotion = shot.seedancePrompt?.trim()
+    ? `【运镜与动作时间轴】\n${shot.seedancePrompt.trim()}`
+    : `【运镜与景别】${shot.shotSize}，${shot.cameraMovement}，动作过程流畅有爆发力与物理碰撞反馈。\n【核心动态】${shot.visualPrompt}`;
+
+  const compactStyle =
+    hasPrevFrame || hasReferenceImages
+      ? project.visualStyle
+      : project.script?.visualBible || project.visualStyle;
 
   return [
-    `【景别与运镜】${shot.shotSize}，${shot.cameraMovement}，时长${shot.durationSec}秒，只专注演好 1 个清晰核心动作与表情变化，动作自然不杂乱。`,
+    coreMotion,
     continuityCue,
-    `【光影与情绪】${shot.lightingAndMood}`,
-    charDesc ? `【出镜人物外观锁定】${charDesc}` : "",
-    `【核心动态画面】${shot.visualPrompt}`,
+    charDesc,
+    `【光影与画风】${shot.lightingAndMood}；${compactStyle}`,
     dialogueCue,
-    shot.audioPrompt ? `【环境音效与音乐】${shot.audioPrompt}` : "",
-    project.script?.visualBible ? `【全剧画风】${project.script.visualBible}` : "",
-    "【原创安全约束】完全原创虚构角色与原创现代场景，普通原创面孔（非任何现实明星或已有影视IP形象），道具与背景无任何品牌Logo、商标或画面印刷文字。",
+    shot.audioPrompt ? `【音效与节奏】${shot.audioPrompt}` : "",
+    "【动态与安全约束】物理运动自然顺滑、电影级动态模糊、骨骼结构严谨无穿模无卡顿；完全原创虚构角色与场景，无商标无水印文字。",
   ]
     .filter(Boolean)
     .join("\n");
@@ -180,7 +196,17 @@ async function extractPrevShotLastFrameDataUrl(
   const prevShot = episode.shots.find(
     (s) => s.shotNumber === shot.shotNumber - 1
   );
-  if (!prevShot || prevShot.videoStatus !== "completed" || !prevShot.localVideoPath) {
+  if (!prevShot || prevShot.videoStatus !== "completed") {
+    return null;
+  }
+
+  // Prefer official Volcengine cloud last_frame_url returned by return_last_frame: true
+  // (carries ByteDance provenance so it avoids real-person privacy false positives!)
+  if (prevShot.lastFrameUrl && /^https?:\/\//i.test(prevShot.lastFrameUrl)) {
+    return prevShot.lastFrameUrl;
+  }
+
+  if (!prevShot.localVideoPath) {
     return null;
   }
 
@@ -311,27 +337,29 @@ async function generateArkSeedanceVideo(
       shot,
       settings
     );
-    const basePrompt = assembleSeedancePrompt(
-      project,
-      episode,
-      shot,
-      project.characters,
-      Boolean(prevFrameDataUrl)
-    );
-    const prompt = safeRetry
-      ? `${basePrompt}\n【重绘要求】更换构图角度与随机人物长相，确保画面为100%原创无版权风险的日常影视画面，避免特写文字或任何品牌标志。`
-      : basePrompt;
     const refUrls = await resolveReferenceImageUrls(
       project,
       episode,
       shot,
       settings
     );
+    const basePrompt = assembleSeedancePrompt(
+      project,
+      episode,
+      shot,
+      project.characters,
+      Boolean(prevFrameDataUrl),
+      refUrls.length > 0
+    );
+    const prompt = safeRetry
+      ? `${basePrompt}\n【重绘要求】更换构图角度与随机人物长相，确保画面为100%原创无版权风险的影视画面，避免特写文字或任何品牌标志。`
+      : basePrompt;
 
-    const duration = Math.min(Math.max(Math.round(shot.durationSec || 5), 4), 10);
+    const duration = Math.min(Math.max(Math.round(shot.durationSec || 5), 4), 12);
 
     const buildPayload = (
-      mode: "first_frame_only" | "first_frame_no_role" | "reference" | "single_i2v" | "text_only"
+      mode: "first_frame_only" | "first_frame_no_role" | "reference" | "single_i2v" | "text_only",
+      opts?: { includeLastFrame?: boolean; includeDraft?: boolean }
     ) => {
       const content: Array<Record<string, unknown>> = [
         {
@@ -340,8 +368,6 @@ async function generateArkSeedanceVideo(
         },
       ];
       if (mode === "first_frame_only" && prevFrameDataUrl) {
-        // Volcengine Seedance forbids mixing first/last frame with reference_image in one request;
-        // the previous shot's tail frame already preserves characters & scene continuity.
         content.push({
           type: "image_url",
           image_url: { url: prevFrameDataUrl },
@@ -366,7 +392,7 @@ async function generateArkSeedanceVideo(
           image_url: { url: refUrls[0] },
         });
       }
-      return {
+      const payload: Record<string, unknown> = {
         model: settings.arkVideoModel,
         content,
         ratio:
@@ -378,6 +404,13 @@ async function generateArkSeedanceVideo(
         duration,
         generate_audio: settings.generateAudio,
       };
+      if (opts?.includeLastFrame !== false) {
+        payload.return_last_frame = true;
+      }
+      if (opts?.includeDraft !== false && settings.seedanceDraftMode) {
+        payload.draft = true;
+      }
+      return payload;
     };
 
     const submitTask = (payload: Record<string, unknown>) =>
@@ -396,49 +429,65 @@ async function generateArkSeedanceVideo(
         ? "reference"
         : "text_only";
 
-    let createRes = await submitTask(buildPayload(primaryMode));
+    let includeLastFrame = true;
+    let includeDraft = Boolean(settings.seedanceDraftMode);
 
-    // Graceful multi-step fallback for Seedance 2.5 parameter & privacy rules:
-    // 1. If a local FFmpeg-extracted tail frame triggers PrivacyInformation ("may contain real person"),
-    //    automatically fall back to Seedream's trusted reference_image URLs (or text_only).
-    // 2. If role / multi-ref triggers 400, fall back to single_i2v / text_only.
+    let createRes = await submitTask(
+      buildPayload(primaryMode, { includeLastFrame, includeDraft })
+    );
+
+    // If model doesn't support return_last_frame or draft, strip unsupported flag & retry once
     if (!createRes.ok && createRes.status === 400) {
       let lastErr = await createRes.text().catch(() => "");
-
-      const isPrivacyBlock =
-        /PrivacyInformation|real person|InputImageSensitiveContentDetected/i.test(
-          lastErr
+      if (/return_last_frame|draft/i.test(lastErr)) {
+        if (/return_last_frame/i.test(lastErr)) includeLastFrame = false;
+        if (/draft/i.test(lastErr)) includeDraft = false;
+        createRes = await submitTask(
+          buildPayload(primaryMode, { includeLastFrame, includeDraft })
         );
-      const isParamIssue =
-        /role|reference|first\/last|first_frame|image_url|ratio|mixed/i.test(
-          lastErr
-        );
-
-      const fallbackModes: Array<
-        "first_frame_no_role" | "reference" | "single_i2v" | "text_only"
-      > = [];
-
-      if (primaryMode === "first_frame_only") {
-        if (!isPrivacyBlock && isParamIssue) {
-          fallbackModes.push("first_frame_no_role");
+        if (!createRes.ok) {
+          lastErr = await createRes.text().catch(() => "");
         }
-        if (refUrls.length > 0) {
-          fallbackModes.push("reference", "single_i2v");
-        }
-        fallbackModes.push("text_only");
-      } else if (primaryMode === "reference") {
-        if (!isPrivacyBlock && isParamIssue && refUrls.length > 0) {
-          fallbackModes.push("single_i2v");
-        }
-        fallbackModes.push("text_only");
       }
 
-      for (const nextMode of fallbackModes) {
-        if (!isPrivacyBlock && !isParamIssue) break;
-        createRes = await submitTask(buildPayload(nextMode));
-        if (createRes.ok) break;
-        lastErr = await createRes.text().catch(() => "");
-        if (createRes.status !== 400) break;
+      if (!createRes.ok && createRes.status === 400) {
+        const isPrivacyBlock =
+          /PrivacyInformation|real person|InputImageSensitiveContentDetected/i.test(
+            lastErr
+          );
+        const isParamIssue =
+          /role|reference|first\/last|first_frame|image_url|ratio|mixed/i.test(
+            lastErr
+          );
+
+        const fallbackModes: Array<
+          "first_frame_no_role" | "reference" | "single_i2v" | "text_only"
+        > = [];
+
+        if (primaryMode === "first_frame_only") {
+          if (!isPrivacyBlock && isParamIssue) {
+            fallbackModes.push("first_frame_no_role");
+          }
+          if (refUrls.length > 0) {
+            fallbackModes.push("reference", "single_i2v");
+          }
+          fallbackModes.push("text_only");
+        } else if (primaryMode === "reference") {
+          if (!isPrivacyBlock && isParamIssue && refUrls.length > 0) {
+            fallbackModes.push("single_i2v");
+          }
+          fallbackModes.push("text_only");
+        }
+
+        for (const nextMode of fallbackModes) {
+          if (!isPrivacyBlock && !isParamIssue) break;
+          createRes = await submitTask(
+            buildPayload(nextMode, { includeLastFrame, includeDraft })
+          );
+          if (createRes.ok) break;
+          lastErr = await createRes.text().catch(() => "");
+          if (createRes.status !== 400) break;
+        }
       }
 
       if (!createRes.ok) {
@@ -469,6 +518,7 @@ async function generateArkSeedanceVideo(
   // Poll task status until succeeded or failed (max ~8 minutes)
   const maxAttempts = 96;
   let remoteVideoUrl: string | undefined;
+  let lastFrameUrl: string | undefined;
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     const pollRes = await fetch(
@@ -490,8 +540,11 @@ async function generateArkSeedanceVideo(
     const taskData = (await pollRes.json()) as {
       status?: string;
       error?: { message?: string } | string;
-      content?: { video_url?: string } | Array<{ video_url?: string; url?: string }>;
+      content?:
+        | { video_url?: string; last_frame_url?: string }
+        | Array<{ video_url?: string; url?: string; last_frame_url?: string }>;
       video_url?: string;
+      last_frame_url?: string;
     };
 
     const status = (taskData.status || "").toLowerCase();
@@ -507,6 +560,19 @@ async function generateArkSeedanceVideo(
       } else if (Array.isArray(taskData.content)) {
         const item = taskData.content.find((c) => c.video_url || c.url);
         remoteVideoUrl = item?.video_url || item?.url;
+      }
+
+      if (taskData.last_frame_url) {
+        lastFrameUrl = taskData.last_frame_url;
+      } else if (
+        taskData.content &&
+        !Array.isArray(taskData.content) &&
+        taskData.content.last_frame_url
+      ) {
+        lastFrameUrl = taskData.content.last_frame_url;
+      } else if (Array.isArray(taskData.content)) {
+        const lfItem = taskData.content.find((c) => c.last_frame_url);
+        lastFrameUrl = lfItem?.last_frame_url;
       }
       break;
     }
@@ -540,6 +606,7 @@ async function generateArkSeedanceVideo(
     localVideoPath: relPath,
     videoUrl: buildAssetApiUrl(project.id, relPath),
     remoteVideoUrl,
+    lastFrameUrl,
     videoTaskId: taskId,
   };
 }
