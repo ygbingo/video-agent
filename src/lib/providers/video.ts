@@ -62,27 +62,71 @@ function wrapTextLines(text: string, maxCharsPerLine: number): string[] {
   return lines;
 }
 
+interface ResolvedReference {
+  url: string;
+  label: string;
+  source: "remote" | "local_base64";
+}
+
+function isSignedUrlExpired(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    const dateParam = parsed.searchParams.get("X-Tos-Date");
+    const expiresParam = parsed.searchParams.get("X-Tos-Expires");
+    if (!dateParam || !expiresParam) return false;
+    // Parse YYYYMMDDTHHMMSSZ
+    const m = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/.exec(dateParam);
+    if (!m) return false;
+    const issuedMs = Date.UTC(
+      Number(m[1]),
+      Number(m[2]) - 1,
+      Number(m[3]),
+      Number(m[4]),
+      Number(m[5]),
+      Number(m[6])
+    );
+    const ttlMs = Number(expiresParam) * 1000;
+    // Treat as expired 10 minutes before actual expiry to avoid mid-poll failure
+    return Date.now() >= issuedMs + ttlMs - 10 * 60 * 1000;
+  } catch {
+    return false;
+  }
+}
+
 function assembleSeedancePrompt(
   project: DramaProject,
   episode: Episode,
   shot: ShotItem,
   characters: CharacterProfile[],
   hasPrevFrame: boolean,
-  hasReferenceImages: boolean
+  references: ResolvedReference[]
 ): string {
   const involved = characters.filter((c) => shot.characterIds.includes(c.id));
-  const charNames = involved.map((c) => c.name).join("、");
-  // Official Seedance best practice: when reference images / first_frame are supplied,
-  // avoid repeating 200+ chars of static appearance prose (which locks the model into stiff poster poses).
-  // Keep 85% of the prompt focused on dynamic action trajectory, camera movement, and physics!
-  const charDesc =
-    hasPrevFrame || hasReferenceImages
-      ? charNames
-        ? `画面主体为参考图中的${charNames}，严格保持参考图人物外观与服装一致，全身肢体自由舒展、动作连贯流畅。`
-        : ""
-      : involved
-          .map((c) => `${c.name}（${c.appearancePrompt}）`)
-          .join("；");
+  const hasReferenceImages = references.length > 0;
+
+  let charDesc = "";
+  if (hasReferenceImages) {
+    // Explicitly map Image1/Image2/Image3 to exact roles + concise costume anchor
+    // (short enough to preserve dynamic motion, specific enough to prevent character swap!)
+    const mapping = references
+      .map((r, idx) => `参考图${idx + 1}=${r.label}`)
+      .join("；");
+    const anchors = involved
+      .map((c) => `${c.name}（${c.costumeNotes || c.role}）`)
+      .join("、");
+    charDesc = `【参考图精准绑定】${mapping}。严格锁定各角色参考图的面容、发型与核心服饰（${anchors}），绝不互换服装或改脸，同时肢体动作完全舒展流畅。`;
+  } else if (hasPrevFrame) {
+    const anchors = involved
+      .map((c) => `${c.name}（${c.costumeNotes || c.role}）`)
+      .join("、");
+    charDesc = anchors
+      ? `画面主体严格延续首帧中的${anchors}外观与服饰，肢体舒展流畅。`
+      : "";
+  } else {
+    charDesc = involved
+      .map((c) => `${c.name}（${c.appearancePrompt}）`)
+      .join("；");
+  }
 
   const dialogueMode =
     shot.dialogueMode ||
@@ -129,17 +173,23 @@ async function resolveImageAsUrlOrDataUri(
   projectId: string,
   remoteUrl?: string,
   localRelPath?: string
-): Promise<string | null> {
-  if (remoteUrl && /^https?:\/\//i.test(remoteUrl)) {
-    return remoteUrl;
+): Promise<{ url: string; source: "remote" | "local_base64" } | null> {
+  if (remoteUrl && /^https?:\/\//i.test(remoteUrl) && !isSignedUrlExpired(remoteUrl)) {
+    return { url: remoteUrl, source: "remote" };
   }
   if (localRelPath && /\.(png|jpe?g|webp)$/i.test(localRelPath)) {
     try {
       const abs = path.join(getProjectDir(projectId), localRelPath);
       const buf = await fs.readFile(abs);
-      const ext = path.extname(localRelPath).toLowerCase().replace(".", "");
-      const mime = ext === "jpg" ? "jpeg" : ext;
-      return `data:image/${mime};base64,${buf.toString("base64")}`;
+      // Detect real image magic bytes (Seedream sometimes returns JPEG saved with .png ext)
+      const isJpeg = buf[0] === 0xff && buf[1] === 0xd8;
+      const isPng = buf[0] === 0x89 && buf[1] === 0x50;
+      const isWebp = buf.slice(0, 4).toString("ascii") === "RIFF";
+      const mime = isJpeg ? "jpeg" : isPng ? "png" : isWebp ? "webp" : "png";
+      return {
+        url: `data:image/${mime};base64,${buf.toString("base64")}`,
+        source: "local_base64",
+      };
     } catch {
       return null;
     }
@@ -147,40 +197,52 @@ async function resolveImageAsUrlOrDataUri(
   return null;
 }
 
-async function resolveReferenceImageUrls(
+async function resolveReferenceImages(
   project: DramaProject,
   episode: Episode,
   shot: ShotItem,
   settings: ProviderSettings
-): Promise<string[]> {
-  const urls: string[] = [];
+): Promise<ResolvedReference[]> {
+  const refs: ResolvedReference[] = [];
 
-  // 1. Include Episode Scene Anchor image first so spatial lighting & set stay unified
-  if (settings.useSceneAnchor) {
-    const sceneUrl = await resolveImageAsUrlOrDataUri(
-      project.id,
-      episode.remoteSceneImageUrl,
-      episode.localSceneImagePath
-    );
-    if (sceneUrl) urls.push(sceneUrl);
-  }
-
-  // 2. Include up to 2 involved character reference portraits
+  // 1. Prioritize character reference portraits first so character identity is strongest
   if (settings.useCharacterReference) {
     const involved = project.characters.filter((c) =>
       shot.characterIds.includes(c.id)
     );
     for (const ch of involved.slice(0, 2)) {
-      const url = await resolveImageAsUrlOrDataUri(
+      const resolved = await resolveImageAsUrlOrDataUri(
         project.id,
         ch.remoteImageUrl,
         ch.localImagePath
       );
-      if (url) urls.push(url);
+      if (resolved) {
+        refs.push({
+          url: resolved.url,
+          label: `角色「${ch.name}」定妆照`,
+          source: resolved.source,
+        });
+      }
     }
   }
 
-  return urls.slice(0, 3);
+  // 2. Include Episode Scene Anchor image so spatial lighting & set stay unified
+  if (settings.useSceneAnchor) {
+    const sceneResolved = await resolveImageAsUrlOrDataUri(
+      project.id,
+      episode.remoteSceneImageUrl,
+      episode.localSceneImagePath
+    );
+    if (sceneResolved) {
+      refs.push({
+        url: sceneResolved.url,
+        label: `主场景「${episode.primaryLocation || "主舞台"}」空镜`,
+        source: sceneResolved.source,
+      });
+    }
+  }
+
+  return refs.slice(0, 3);
 }
 
 async function extractPrevShotLastFrameDataUrl(
@@ -201,8 +263,12 @@ async function extractPrevShotLastFrameDataUrl(
   }
 
   // Prefer official Volcengine cloud last_frame_url returned by return_last_frame: true
-  // (carries ByteDance provenance so it avoids real-person privacy false positives!)
-  if (prevShot.lastFrameUrl && /^https?:\/\//i.test(prevShot.lastFrameUrl)) {
+  // (only if its signed TOS URL has not expired!)
+  if (
+    prevShot.lastFrameUrl &&
+    /^https?:\/\//i.test(prevShot.lastFrameUrl) &&
+    !isSignedUrlExpired(prevShot.lastFrameUrl)
+  ) {
     return prevShot.lastFrameUrl;
   }
 
@@ -337,25 +403,36 @@ async function generateArkSeedanceVideo(
       shot,
       settings
     );
-    const refUrls = await resolveReferenceImageUrls(
+    const refs = await resolveReferenceImages(
       project,
       episode,
       shot,
       settings
     );
-    const basePrompt = assembleSeedancePrompt(
-      project,
-      episode,
-      shot,
-      project.characters,
-      Boolean(prevFrameDataUrl),
-      refUrls.length > 0
-    );
-    const prompt = safeRetry
-      ? `${basePrompt}\n【重绘要求】更换构图角度与随机人物长相，确保画面为100%原创无版权风险的影视画面，避免特写文字或任何品牌标志。`
-      : basePrompt;
-
     const duration = Math.min(Math.max(Math.round(shot.durationSec || 5), 4), 12);
+
+    const buildPromptForMode = (
+      mode: "first_frame_only" | "first_frame_no_role" | "reference" | "single_i2v" | "text_only"
+    ) => {
+      const usePrev = mode === "first_frame_only" || mode === "first_frame_no_role";
+      const activeRefs =
+        mode === "reference"
+          ? refs
+          : mode === "single_i2v"
+            ? refs.slice(0, 1)
+            : [];
+      const base = assembleSeedancePrompt(
+        project,
+        episode,
+        shot,
+        project.characters,
+        usePrev && Boolean(prevFrameDataUrl),
+        activeRefs
+      );
+      return safeRetry
+        ? `${base}\n【重绘要求】更换构图角度，保持角色外观与参考图一致，确保画面为100%原创无版权风险的影视画面，无商标文字。`
+        : base;
+    };
 
     const buildPayload = (
       mode: "first_frame_only" | "first_frame_no_role" | "reference" | "single_i2v" | "text_only",
@@ -364,7 +441,7 @@ async function generateArkSeedanceVideo(
       const content: Array<Record<string, unknown>> = [
         {
           type: "text",
-          text: prompt,
+          text: buildPromptForMode(mode),
         },
       ];
       if (mode === "first_frame_only" && prevFrameDataUrl) {
@@ -378,18 +455,18 @@ async function generateArkSeedanceVideo(
           type: "image_url",
           image_url: { url: prevFrameDataUrl },
         });
-      } else if (mode === "reference" && refUrls.length > 0) {
-        for (const refUrl of refUrls) {
+      } else if (mode === "reference" && refs.length > 0) {
+        for (const ref of refs) {
           content.push({
             type: "image_url",
-            image_url: { url: refUrl },
+            image_url: { url: ref.url },
             role: "reference_image",
           });
         }
-      } else if (mode === "single_i2v" && refUrls.length > 0) {
+      } else if (mode === "single_i2v" && refs.length > 0) {
         content.push({
           type: "image_url",
-          image_url: { url: refUrls[0] },
+          image_url: { url: refs[0].url },
         });
       }
       const payload: Record<string, unknown> = {
@@ -425,7 +502,7 @@ async function generateArkSeedanceVideo(
 
     const primaryMode = prevFrameDataUrl
       ? "first_frame_only"
-      : refUrls.length > 0
+      : refs.length > 0
         ? "reference"
         : "text_only";
 
@@ -456,7 +533,7 @@ async function generateArkSeedanceVideo(
             lastErr
           );
         const isParamIssue =
-          /role|reference|first\/last|first_frame|image_url|ratio|mixed/i.test(
+          /role|reference|first\/last|first_frame|image_url|ratio|mixed|expired|download/i.test(
             lastErr
           );
 
@@ -468,12 +545,12 @@ async function generateArkSeedanceVideo(
           if (!isPrivacyBlock && isParamIssue) {
             fallbackModes.push("first_frame_no_role");
           }
-          if (refUrls.length > 0) {
+          if (refs.length > 0) {
             fallbackModes.push("reference", "single_i2v");
           }
           fallbackModes.push("text_only");
         } else if (primaryMode === "reference") {
-          if (!isPrivacyBlock && isParamIssue && refUrls.length > 0) {
+          if (!isPrivacyBlock && isParamIssue && refs.length > 0) {
             fallbackModes.push("single_i2v");
           }
           fallbackModes.push("text_only");
