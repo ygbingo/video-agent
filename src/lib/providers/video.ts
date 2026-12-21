@@ -262,6 +262,27 @@ async function extractPrevShotLastFrameDataUrl(
     return null;
   }
 
+  // CRITICAL: Seedance forbids mixing first_frame with reference_image.
+  // 1. If this shot introduces any character NOT present in prevShot (e.g. Shot 1 had Rival only,
+  //    Shot 2 introduces Monkey King), prevShot's tail frame lacks that character's face/costume!
+  //    We MUST fall back to reference_image mode so Seedance sees every character portrait.
+  const prevCharSet = new Set(prevShot.characterIds || []);
+  const introducesNewCharacter = shot.characterIds.some(
+    (id) => !prevCharSet.has(id)
+  );
+  if (introducesNewCharacter) {
+    return null;
+  }
+
+  // 2. Prevent multi-hop "telephone game" face drift: never chain first_frame -> first_frame -> first_frame,
+  //    and never chain off a close-up shot (特写) where faces/full bodies aren't visible.
+  if (
+    prevShot.continuityMode === "continue_prev_frame" ||
+    /特写/.test(prevShot.shotSize || "")
+  ) {
+    return null;
+  }
+
   // Prefer official Volcengine cloud last_frame_url returned by return_last_frame: true
   // (only if its signed TOS URL has not expired!)
   if (
