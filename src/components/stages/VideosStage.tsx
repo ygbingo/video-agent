@@ -79,21 +79,50 @@ export function VideosStage({
           )}
           {activeEpisode && shots.length > 0 && (
             <>
-              <button
-                type="button"
-                disabled={Boolean(busyAction)}
-                onClick={() => onGenerateVideos(activeEpisode.id, undefined, false)}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-[#E5A03C] px-4 py-2 text-xs font-semibold text-[#0B0C10] hover:bg-[#F1B355] disabled:opacity-50"
-              >
-                {busyAction === "videos" || busyAction === "auto" ? (
-                  <RefreshCw className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <Play className="h-3.5 w-3.5" />
-                )}
-                {completedCount === shots.length
-                  ? "所有镜头已就绪"
-                  : `批量生成待完成镜头 (${completedCount}/${shots.length})`}
-              </button>
+              {completedCount < shots.length && (
+                <button
+                  type="button"
+                  disabled={Boolean(busyAction)}
+                  onClick={() =>
+                    onGenerateVideos(activeEpisode.id, undefined, false)
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-[#E5A03C] px-4 py-2 text-xs font-semibold text-[#0B0C10] hover:bg-[#F1B355] disabled:opacity-50"
+                >
+                  {busyAction === "videos" || busyAction === "auto" ? (
+                    <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Play className="h-3.5 w-3.5" />
+                  )}
+                  批量生成待完成镜头 ({completedCount}/{shots.length})
+                </button>
+              )}
+              {completedCount > 0 && (
+                <button
+                  type="button"
+                  disabled={Boolean(busyAction)}
+                  onClick={() => {
+                    if (
+                      window.confirm(
+                        `确定要使用当前视频模型重新生成本集全部 ${shots.length} 个镜头吗？（将覆盖已有分段视频并消耗对应额度）`
+                      )
+                    ) {
+                      onGenerateVideos(activeEpisode.id, undefined, true);
+                    }
+                  }}
+                  className={`inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold transition disabled:opacity-50 ${
+                    completedCount === shots.length
+                      ? "bg-[#E5A03C] text-[#0B0C10] hover:bg-[#F1B355]"
+                      : "bg-[#191D29] text-[#E5A03C] ring-1 ring-[#E5A03C]/35 hover:bg-[#232838]"
+                  }`}
+                >
+                  <RefreshCw
+                    className={`h-3.5 w-3.5 ${
+                      busyAction === "videos" ? "animate-spin" : ""
+                    }`}
+                  />
+                  全部重绘本集 ({shots.length} 镜)
+                </button>
+              )}
               {completedCount > 0 && (
                 <button
                   type="button"
