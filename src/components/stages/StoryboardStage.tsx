@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useImperativeHandle, useState, type Ref } from "react";
 import {
   ArrowRight,
   Camera,
@@ -22,10 +22,17 @@ import type {
   DramaProject,
   Episode,
   ShotBeatType,
+  ProviderSettings,
   ShotItem,
 } from "@/lib/types";
 
+import { sceneImpact, type VersionTarget } from "@/lib/versions";
+import { referenceWarnings } from "@/lib/references";
+import { VersionPicker } from "../VersionPicker";
+
 interface StoryboardStageProps {
+  settings: ProviderSettings;
+  onSelectVersion: (target: VersionTarget) => Promise<void>;
   project: DramaProject;
   activeEpisode: Episode | undefined;
   busyAction: string | null;
@@ -33,7 +40,8 @@ interface StoryboardStageProps {
   onGenerateScene: (episodeId: string) => Promise<void>;
   onGenerateStoryboard: (episodeId: string) => Promise<void>;
   onOptimizePrompts: (episodeId: string, shotId?: string) => Promise<void>;
-  onSaveProject: (patch: Partial<DramaProject>, logMsg?: string) => Promise<void>;
+  onSaveProject: (patch: Partial<DramaProject>, logMsg?: string) => Promise<boolean>;
+  saveDraft: Ref<() => Promise<boolean>>;
   onGoNext: () => void;
 }
 
@@ -50,6 +58,8 @@ const BEAT_META: Record<
 
 export function StoryboardStage({
   project,
+  settings,
+  onSelectVersion,
   activeEpisode,
   busyAction,
   onSelectEpisode,
@@ -57,6 +67,7 @@ export function StoryboardStage({
   onGenerateStoryboard,
   onOptimizePrompts,
   onSaveProject,
+  saveDraft,
   onGoNext,
 }: StoryboardStageProps) {
   const [shots, setShots] = useState<ShotItem[]>(activeEpisode?.shots || []);
@@ -143,7 +154,7 @@ export function StoryboardStage({
   };
 
   const handleSave = async () => {
-    if (!activeEpisode) return;
+    if (!activeEpisode) return false;
     const nextEpisodes = project.episodes.map((ep) =>
       ep.id === activeEpisode.id
         ? {
@@ -154,16 +165,18 @@ export function StoryboardStage({
           }
         : ep
     );
-    await onSaveProject(
+    const saved = await onSaveProject(
       { episodes: nextEpisodes },
       `保存了第 ${activeEpisode.episodeNumber} 集的主场景设定与分段镜头修改`
     );
-    setDirty(false);
+    if (saved) setDirty(false);
+    return saved;
   };
+
+  useImperativeHandle(saveDraft, () => async () => !dirty || handleSave());
 
   const handleGenerateSceneClick = async () => {
     if (!activeEpisode) return;
-    if (dirty) await handleSave();
     await onGenerateScene(activeEpisode.id);
   };
 
@@ -209,7 +222,6 @@ export function StoryboardStage({
                   type="button"
                   disabled={Boolean(busyAction)}
                   onClick={async () => {
-                    if (dirty) await handleSave();
                     await onOptimizePrompts(activeEpisode.id);
                   }}
                   className="inline-flex items-center gap-1.5 rounded-xl bg-[#1D2230] px-3.5 py-2 text-xs font-medium text-[#93C5FD] ring-1 ring-[#60A5FA]/35 hover:bg-[#252C3F] disabled:opacity-50"
@@ -241,8 +253,7 @@ export function StoryboardStage({
                 <button
                   type="button"
                   onClick={async () => {
-                    if (dirty) await handleSave();
-                    onGoNext();
+                    if (!dirty || await handleSave()) onGoNext();
                   }}
                   className="inline-flex items-center gap-1.5 rounded-xl bg-[#191D29] px-3.5 py-2 text-xs font-medium text-[#E2E8F0] ring-1 ring-white/10 hover:bg-[#232838]"
                 >
@@ -278,7 +289,7 @@ export function StoryboardStage({
             })}
           </div>
           <span className="text-xs font-mono-code text-[#9CA3AF]">
-            共 {shots.length} 镜头 · 预计总时长 {totalSec}s
+            共 {shots.length} 镜头 · 计划片长 {totalSec}s
           </span>
         </div>
       )}
@@ -288,7 +299,7 @@ export function StoryboardStage({
         <div className="grid gap-4 lg:grid-cols-12">
           <div className="flex flex-col gap-3 rounded-2xl bg-[#141720] p-4 ring-1 ring-white/8 sm:flex-row lg:col-span-8">
             <div className="relative h-32 w-full shrink-0 overflow-hidden rounded-xl bg-[#0D0F15] ring-1 ring-white/8 sm:w-44">
-              {activeEpisode.sceneImageUrl ? (
+              {activeEpisode.sceneImageUrl && (activeEpisode.mockScenePreview || (activeEpisode.sceneImageAvailable && !activeEpisode.sceneRemoteOnly)) ? (
                 // eslint-disable-next-line @next/next/no-img-element
                 <img
                   src={activeEpisode.sceneImageUrl}
@@ -299,14 +310,14 @@ export function StoryboardStage({
                 <div className="flex h-full flex-col items-center justify-center p-3 text-center">
                   <ImageIcon className="mb-1.5 h-6 w-6 text-[#4B5563]" />
                   <span className="text-[11px] text-[#6B7280]">
-                    未生成主场景锚点图
+                    {activeEpisode.sceneRemoteOnly ? "仅远程，未验证可访问性" : "暂无可用主场景图"}
                   </span>
                 </div>
               )}
-              {activeEpisode.sceneImageStatus === "completed" && (
+              {activeEpisode.sceneImageAvailable && (
                 <span className="absolute top-2 left-2 inline-flex items-center gap-1 rounded bg-black/75 px-1.5 py-0.5 text-[10px] text-[#34D399]">
                   <CheckCircle2 className="h-2.5 w-2.5" />
-                  空间锁定
+                  当前参考
                 </span>
               )}
             </div>
@@ -352,6 +363,17 @@ export function StoryboardStage({
                 }}
                 placeholder="本集无人空镜场景描述（自动作为 Seedance 空间与光影参考图）"
                 className="w-full resize-none rounded-lg bg-[#0D0F15] px-2.5 py-1.5 text-[11px] leading-relaxed text-[#9CA3AF] ring-1 ring-white/8 outline-none focus:ring-[#E5A03C]"
+              />
+              <div className="break-all text-xs text-[#CBD5E1]">
+                {activeEpisode.sceneImageSource || (activeEpisode.sceneImageUrl || activeEpisode.sceneImageAvailable ? "场景图来源未知" : "暂无场景图")}
+                {activeEpisode.mockScenePreview && " · 仅演示"}
+              </div>
+              <VersionPicker
+                key={activeEpisode.id}
+                target={{ kind: "scene", episodeId: activeEpisode.id }}
+                options={(activeEpisode.sceneImageVersions || []).map((v) => [v.sceneImageSource || "来源未知",
+                  v.sceneImageCreatedAt && new Date(v.sceneImageCreatedAt).toLocaleString("zh-CN")].filter(Boolean).join(" · "))}
+                onSelect={onSelectVersion} disabled={!!busyAction || dirty} impact={sceneImpact(activeEpisode)}
               />
               {activeEpisode.sceneImageError && (
                 <div className="text-[11px] text-[#F87171]">
@@ -510,7 +532,6 @@ export function StoryboardStage({
                       type="button"
                       disabled={Boolean(busyAction)}
                       onClick={async () => {
-                        if (dirty) await handleSave();
                         if (activeEpisode) {
                           await onOptimizePrompts(activeEpisode.id, shot.id);
                         }
@@ -582,11 +603,15 @@ export function StoryboardStage({
                           className="h-2 w-2 rounded-full"
                           style={{ backgroundColor: ch.accentColor }}
                         />
-                        {ch.name}
+                        {ch.name}{!ch.imageAvailable && " · 缺定妆"}
                       </button>
                     );
                   })}
                 </div>
+
+                <p className="mb-3 text-xs leading-relaxed text-[#E6C589]">
+                  {referenceWarnings(project, { ...activeEpisode, shots }, shot, settings).join(" ")}
+                </p>
 
                 {/* Visual Prompt + Dialogue */}
                 <div className="grid gap-3 lg:grid-cols-3">

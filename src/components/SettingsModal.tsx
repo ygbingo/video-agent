@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { CheckCircle2, Cpu, KeyRound, Layers, PlugZap, X } from "lucide-react";
+import { PRICE_CHECKED_AT, PRICE_SOURCE, supportsSeedanceDraft } from "@/lib/seedance";
 import type { ProviderSettings } from "@/lib/types";
 
 export interface ClientSettings extends ProviderSettings {
@@ -82,6 +83,19 @@ export function SettingsModal({
   };
 
   const handleTestArk = async () => {
+    const model = form.arkLlmModel.trim();
+    if (!model) {
+      setTestResult({ ok: false, message: "请先填写豆包文本模型或接入点 ID。" });
+      return;
+    }
+    const estimate = [
+      "确认测试方舟文本模型连接？",
+      `将实际调用 ${model} 1 次，发送“请仅回复 OK”，最多输出 16 个 token。`,
+      "文本费用未知，合计估算未知。预计耗时未知。",
+      "估算仅供参考，实际费用以服务商账单为准。",
+    ].join("\n");
+    if (!window.confirm(estimate)) return;
+
     setTesting(true);
     setTestResult(null);
     try {
@@ -91,7 +105,9 @@ export function SettingsModal({
         body: JSON.stringify({
           arkApiKey: form.arkApiKey,
           arkBaseUrl: form.arkBaseUrl,
-          arkLlmModel: form.arkLlmModel,
+          arkLlmModel: model,
+          confirmed: true,
+          confirmedModel: model,
         }),
       });
       const data = await res.json();
@@ -149,7 +165,7 @@ export function SettingsModal({
               模型 API 与视频合成设置
             </h2>
             <p className="mt-0.5 text-xs text-[#9CA3AF]">
-              支持火山引擎方舟（豆包 + Seedream + Seedance）、OpenAI 兼容接口及零成本 Mock 演示模式
+              设置用于后续生成。已有素材按生成记录显示来源，未记录的来源显示为未知。
             </p>
           </div>
           <button
@@ -178,7 +194,7 @@ export function SettingsModal({
           >
             <div className="font-semibold">Mock 演示</div>
             <div className="mt-0.5 text-[11px] opacity-75">
-              免 Key 本地渲染
+              本地渲染，配音另选
             </div>
           </button>
           <button
@@ -321,7 +337,7 @@ export function SettingsModal({
               type="button"
               disabled={testing}
               onClick={handleTestArk}
-              className="inline-flex items-center gap-1 rounded-lg bg-[#1A1E2A] px-2.5 py-1 text-[11px] text-[#E5A03C] ring-1 ring-[#E5A03C]/35 hover:bg-[#E5A03C] hover:text-[#0B0C10] disabled:opacity-50"
+              className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-[#1A1E2A] px-2.5 py-1 text-[11px] text-[#E5A03C] ring-1 ring-[#E5A03C]/35 hover:bg-[#E5A03C] hover:text-[#0B0C10] disabled:opacity-50"
             >
               <PlugZap className="h-3 w-3" />
               {testing ? "测试中..." : "测试连接"}
@@ -471,7 +487,7 @@ export function SettingsModal({
                 }
                 className="accent-[#E5A03C]"
               />
-              <span>启用上一镜尾帧接力 (first_frame)</span>
+              <span>允许用上一镜尾帧作为首帧</span>
             </label>
             <label className="flex cursor-pointer items-center gap-2">
               <input
@@ -488,16 +504,47 @@ export function SettingsModal({
               <input
                 type="checkbox"
                 checked={Boolean(form.seedanceDraftMode)}
+                disabled={
+                  supportsSeedanceDraft(form.arkVideoModel.trim()) === false &&
+                  !form.seedanceDraftMode
+                }
                 onChange={(e) =>
                   setForm({ ...form, seedanceDraftMode: e.target.checked })
                 }
-                className="accent-[#E5A03C]"
+                className="accent-[#E5A03C] disabled:opacity-45"
               />
-              <span className="text-[#FDE68A]">
-                480P 草稿试拍模式（draft: true · 低成本验运镜流畅度）
+              <span
+                className={
+                  supportsSeedanceDraft(form.arkVideoModel.trim()) === false
+                    ? "text-[#9CA3AF]"
+                    : "text-[#FDE68A]"
+                }
+              >
+                生成样片（Draft，仅部分模型支持）
               </span>
             </label>
           </div>
+          {supportsSeedanceDraft(form.arkVideoModel.trim()) === false && (
+            <p className="mt-2 text-xs leading-5 text-[#FDE68A]">
+              {form.seedanceDraftMode
+                ? `当前视频模型 ${form.arkVideoModel.trim()} 不支持样片模式，生成视频前请取消勾选或改用 2.5。`
+                : `当前视频模型 ${form.arkVideoModel.trim()} 不支持样片模式（仅 2.5 等支持 Draft 的模型可用）。`}
+            </p>
+          )}
+          <p className="mt-3 text-xs leading-5 text-[#9CA3AF]">
+            实际接力时仅传上一镜尾帧，人物和场景通过文字描述。参考图和尾帧都无法保证跨镜头一致。
+          </p>
+          <p className="mt-1 text-xs leading-5 text-[#9CA3AF]">
+            样片也可能计费。生成前按所选模型和设置估算，套餐或自定义接口的价格可能未知。
+            <a
+              className="ml-1 text-[#E5A03C] underline-offset-2 hover:underline"
+              href={PRICE_SOURCE}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              方舟官方单价（{PRICE_CHECKED_AT} 核对）
+            </a>
+          </p>
         </div>
 
         {/* OpenAI Compatible Config */}

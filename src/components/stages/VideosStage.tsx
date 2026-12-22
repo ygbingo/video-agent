@@ -10,14 +10,18 @@ import {
   Play,
   RefreshCw,
 } from "lucide-react";
-import type { DramaProject, Episode } from "@/lib/types";
+import { hasVideo, pendingId, videoSource } from "@/lib/assets";
+import { referenceWarnings } from "@/lib/references";
+import type { DramaProject, Episode, ProviderSettings } from "@/lib/types";
+import { videoImpact, type VersionTarget } from "@/lib/versions";
+import { VersionPicker } from "../VersionPicker";
 
 interface VideosStageProps {
   project: DramaProject;
   activeEpisode: Episode | undefined;
   busyAction: string | null;
-  videoProvider: "mock" | "ark";
-  seedanceDraftMode?: boolean;
+  settings: ProviderSettings;
+  onSelectVersion: (target: VersionTarget) => Promise<void>;
   onSelectEpisode: (episodeId: string) => void;
   onGenerateScene: (episodeId: string) => Promise<void>;
   onGenerateVideos: (
@@ -32,15 +36,18 @@ export function VideosStage({
   project,
   activeEpisode,
   busyAction,
-  videoProvider,
-  seedanceDraftMode,
+  settings,
+  onSelectVersion,
   onSelectEpisode,
   onGenerateScene,
   onGenerateVideos,
   onGoNext,
 }: VideosStageProps) {
   const shots = activeEpisode?.shots || [];
-  const completedCount = shots.filter((s) => s.videoStatus === "completed").length;
+  const { videoProvider, seedanceDraftMode } = settings;
+  const completedCount = shots.filter(hasVideo).length;
+  const pendingCount = shots.filter(pendingId).length;
+  const missingCount = shots.filter((s) => !hasVideo(s) && !pendingId(s)).length;
   const isVertical = project.aspectRatio === "9:16";
 
   return (
@@ -54,7 +61,7 @@ export function VideosStage({
             </span>
             {videoProvider === "ark" && seedanceDraftMode && (
               <span className="rounded bg-[#E5A03C]/20 px-2 py-0.5 text-[10px] font-semibold text-[#FDE68A]">
-                480P 草稿试拍模式
+                已请求草稿模式
               </span>
             )}
           </div>
@@ -72,14 +79,12 @@ export function VideosStage({
               className="inline-flex items-center gap-1.5 rounded-xl bg-[#191D29] px-3 py-2 text-xs text-[#CBD5E1] ring-1 ring-white/10 hover:bg-[#232838] disabled:opacity-50"
             >
               <ImageIcon className="h-3.5 w-3.5 text-[#E5A03C]" />
-              {activeEpisode.sceneImageStatus === "completed"
-                ? "主场景图已锁定"
-                : "先生成主场景参考图"}
+              {activeEpisode.sceneImageUrl ? "重绘主场景图" : "生成主场景图"}
             </button>
           )}
           {activeEpisode && shots.length > 0 && (
             <>
-              {completedCount < shots.length && (
+              {missingCount + pendingCount > 0 && (
                 <button
                   type="button"
                   disabled={Boolean(busyAction)}
@@ -93,22 +98,17 @@ export function VideosStage({
                   ) : (
                     <Play className="h-3.5 w-3.5" />
                   )}
-                  批量生成待完成镜头 ({completedCount}/{shots.length})
+                  {[
+                    missingCount ? `生成 ${missingCount} 镜` : "",
+                    pendingCount ? `续查 ${pendingCount} 镜` : "",
+                  ].filter(Boolean).join(" · ")}
                 </button>
               )}
-              {completedCount > 0 && (
+              {completedCount > 0 && !pendingCount && (
                 <button
                   type="button"
                   disabled={Boolean(busyAction)}
-                  onClick={() => {
-                    if (
-                      window.confirm(
-                        `确定要使用当前视频模型重新生成本集全部 ${shots.length} 个镜头吗？（将覆盖已有分段视频并消耗对应额度）`
-                      )
-                    ) {
-                      onGenerateVideos(activeEpisode.id, undefined, true);
-                    }
-                  }}
+                  onClick={() => onGenerateVideos(activeEpisode.id, undefined, true)}
                   className={`inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold transition disabled:opacity-50 ${
                     completedCount === shots.length
                       ? "bg-[#E5A03C] text-[#0B0C10] hover:bg-[#F1B355]"
@@ -146,6 +146,7 @@ export function VideosStage({
               <button
                 key={ep.id}
                 type="button"
+                disabled={Boolean(busyAction)}
                 onClick={() => onSelectEpisode(ep.id)}
                 className={`rounded-lg px-3 py-1.5 text-xs font-medium transition ${
                   ep.id === activeEpisode?.id
@@ -159,7 +160,7 @@ export function VideosStage({
           </div>
           <div className="flex items-center gap-3 text-xs font-mono-code">
             <span className="text-[#9CA3AF]">
-              已完成 {completedCount} / {shots.length}
+              可用片段 {completedCount} / {shots.length}
             </span>
             <div className="h-1.5 w-28 overflow-hidden rounded-full bg-[#0D0F15]">
               <div
@@ -192,10 +193,15 @@ export function VideosStage({
           }`}
         >
           {shots.map((shot) => {
-            const isBusy =
-              shot.videoStatus === "generating" ||
-              shot.videoStatus === "queued" ||
-              busyAction === `shot:${shot.id}`;
+            const ready = hasVideo(shot);
+            const pending = pendingId(shot);
+            const isBusy = busyAction === `shot:${shot.id}` ||
+              ((busyAction === "videos" || busyAction === "auto") && !!pending);
+            const input = shot.videoInput;
+            const planned = pending || (ready && input?.mode === "mock" && videoProvider === "mock")
+              ? []
+              : referenceWarnings(project, activeEpisode, shot, settings)
+                .filter((warning) => !input?.warnings?.includes(warning));
 
             return (
               <div
@@ -208,7 +214,7 @@ export function VideosStage({
                     isVertical ? "aspect-[9/16]" : "aspect-video"
                   }`}
                 >
-                  {shot.videoUrl ? (
+                  {ready && shot.videoUrl ? (
                     <video
                       key={shot.videoUrl}
                       src={shot.videoUrl}
@@ -238,9 +244,9 @@ export function VideosStage({
                           ? "Seedance 云端渲染中..."
                           : "FFmpeg 渲染分段预览中..."}
                       </div>
-                      {shot.videoTaskId && (
+                      {pending && (
                         <div className="mt-1 font-mono-code text-[10px] text-[#9CA3AF]">
-                          TASK: {shot.videoTaskId}
+                          TASK: {pending}
                         </div>
                       )}
                     </div>
@@ -250,16 +256,16 @@ export function VideosStage({
                   <div className="pointer-events-none absolute top-2.5 left-2.5 right-2.5 flex items-center justify-between gap-1">
                     <div className="flex items-center gap-1">
                       <span className="rounded-md bg-black/75 px-2 py-0.5 font-mono-code text-[11px] font-semibold text-[#E5A03C] backdrop-blur-sm">
-                        #{String(shot.shotNumber).padStart(2, "0")} · {shot.durationSec}s
+                        #{String(shot.shotNumber).padStart(2, "0")} · 计划 {shot.durationSec}s
                       </span>
-                      {shot.continuityMode === "continue_prev_frame" && (
+                      {ready && input?.mode === "first_frame" && (
                         <span className="inline-flex items-center gap-0.5 rounded-md bg-black/75 px-1.5 py-0.5 text-[10px] text-[#93C5FD]">
                           <Link2 className="h-2.5 w-2.5" />
                           尾帧接力
                         </span>
                       )}
                     </div>
-                    {shot.videoStatus === "completed" && (
+                    {ready && (
                       <span className="inline-flex items-center gap-1 rounded-md bg-black/75 px-2 py-0.5 text-[11px] text-[#34D399]">
                         <CheckCircle2 className="h-3 w-3" />
                         已生成
@@ -285,12 +291,52 @@ export function VideosStage({
                     </p>
                   </div>
 
+                  {(shot.localVideoPath || shot.videoStatus === "completed") && (
+                    <div className="space-y-1 break-words text-[11px] leading-relaxed text-[#CBD5E1]">
+                      <div>{videoSource(input)}</div>
+                      {shot.updatedAt && (
+                        <p className="text-[#9CA3AF]">当前版本 · {new Date(shot.updatedAt).toLocaleString("zh-CN")}</p>
+                      )}
+                      {input?.references?.length ? <p>已传入 {input.references.join("、")}</p> : null}
+                      {input?.warnings?.length ? (
+                        <p className="text-[#9CA3AF]">生成时 · {input.warnings.join(" ")}</p>
+                      ) : null}
+                      {shot.completionTokens != null && (
+                        <p title="usage.completion_tokens">
+                          实际用量 {shot.completionTokens.toLocaleString("zh-CN")} tokens · 非账单
+                        </p>
+                      )}
+                      {!ready && (
+                        <p className="text-[#FDE68A]">已有生成记录，当前片段不可用，请切换版本或重新生成。</p>
+                      )}
+                      {shot.videoWarning && <p className="text-[#FDE68A]">{shot.videoWarning}</p>}
+                    </div>
+                  )}
+                  {pending && (
+                    <div className="break-all text-[11px] text-[#93C5FD]">
+                      已提交，待续查 · {pending}
+                    </div>
+                  )}
+                  {planned.length > 0 && (
+                    <div className="text-[11px] leading-relaxed text-[#FDE68A]">
+                      {ready ? "重绘时" : "生成时"} · {planned.join(" ")}
+                    </div>
+                  )}
                   {shot.videoError && (
-                    <div className="rounded-lg bg-[#F87171]/10 px-2.5 py-1.5 text-[11px] text-[#F87171]">
-                      {shot.videoError}
+                    <div className="break-words rounded-lg bg-[#F87171]/10 px-2.5 py-1.5 text-[11px] text-[#F87171]">
+                      {ready && "已保留原片段。"}{shot.videoError}
                     </div>
                   )}
 
+                  <VersionPicker
+                    options={(shot.videoVersions || []).map((v) =>
+                      `${v.updatedAt ? new Date(v.updatedAt).toLocaleString("zh-CN") : "时间未知"} · ${videoSource(v.videoInput)}`
+                    )}
+                    target={{ kind: "video", episodeId: activeEpisode.id, shotId: shot.id }}
+                    onSelect={onSelectVersion}
+                    disabled={Boolean(busyAction)}
+                    impact={videoImpact(activeEpisode, shot.id) + (pending ? "已提交任务仍可续查。" : "")}
+                  />
                   <button
                     type="button"
                     disabled={Boolean(busyAction)}
@@ -298,7 +344,7 @@ export function VideosStage({
                       onGenerateVideos(
                         activeEpisode.id,
                         shot.id,
-                        shot.videoStatus === "completed"
+                        ready && !pending
                       )
                     }
                     className="mt-auto inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-[#1C202C] py-2 text-xs font-medium text-[#E5A03C] ring-1 ring-[#E5A03C]/25 transition hover:bg-[#E5A03C] hover:text-[#0B0C10] disabled:opacity-45"
@@ -306,12 +352,21 @@ export function VideosStage({
                     <RefreshCw
                       className={`h-3.5 w-3.5 ${isBusy ? "animate-spin" : ""}`}
                     />
-                    {shot.videoStatus === "completed"
-                      ? "重绘此镜头视频"
-                      : shot.videoStatus === "failed"
-                        ? "断点重试生成"
-                        : "生成此镜头视频"}
+                    {pending ? "继续查询已提交任务"
+                      : ready ? "重绘此镜头视频"
+                      : shot.videoStatus === "failed" ? "重新提交生成任务"
+                      : "生成此镜头视频"}
                   </button>
+                  {pending && (
+                    <button
+                      type="button"
+                      disabled={Boolean(busyAction)}
+                      onClick={() => onGenerateVideos(activeEpisode.id, shot.id, true)}
+                      className="text-xs text-[#CBD5E1] underline underline-offset-4 disabled:opacity-45"
+                    >
+                      放弃续查，另提交新任务
+                    </button>
+                  )}
                 </div>
               </div>
             );

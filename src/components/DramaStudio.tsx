@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   BookOpen,
@@ -26,6 +26,11 @@ import type {
   ProjectSummary,
   ProviderSettings,
 } from "@/lib/types";
+import { hasCut, hasVideo } from "@/lib/assets";
+import type { Estimate, RunRequest } from "@/lib/estimate";
+import type { VersionTarget } from "@/lib/versions";
+import { EstimateDialog } from "./EstimateDialog";
+import { AssetSummary } from "./AssetSummary";
 import { NewProjectView } from "./NewProjectView";
 import { SettingsModal, type ClientSettings } from "./SettingsModal";
 import { ScriptStage } from "./stages/ScriptStage";
@@ -91,6 +96,13 @@ export function DramaStudio() {
   const [logsOpen, setLogsOpen] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const saveDraft = useRef<(() => Promise<boolean>) | null>(null);
+  const latestUpdatedAt = useRef<string | undefined>(undefined);
+  latestUpdatedAt.current = project?.updatedAt;
+  const [review, setReview] = useState<{
+    estimate: Estimate;
+    resolve: (approved: boolean) => void;
+  } | null>(null);
   const [bootLoading, setBootLoading] = useState(true);
 
   const loadSettingsData = useCallback(async () => {
@@ -179,68 +191,78 @@ export function DramaStudio() {
   };
 
   const handleSaveProject = async (
-    patch: Partial<DramaProject>,
+    patch: Partial<DramaProject> & { selectVersion?: VersionTarget; restoreRevision?: string },
     logMessage?: string
   ) => {
-    if (!project) return;
+    if (!project) return false;
     setErrorBanner(null);
-    const res = await fetch(`/api/projects/${encodeURIComponent(project.id)}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ ...patch, logMessage }),
-    });
-    if (res.ok) {
+    try {
+      const res = await fetch(`/api/projects/${encodeURIComponent(project.id)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ...patch,
+          logMessage,
+          expectedUpdatedAt: latestUpdatedAt.current ?? project.updatedAt,
+        }),
+      });
       const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "保存失败");
+      latestUpdatedAt.current = data.project.updatedAt;
       setProject(data.project);
+      if (patch.restoreRevision) setActiveStage(data.project.currentStage);
       await refreshProjectList();
-    } else {
-      const err = await res.json().catch(() => ({ error: "保存失败" }));
-      setErrorBanner(err.error || "保存失败");
+      return true;
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "保存失败");
+      return false;
     }
+  };
+
+  const onSelectVersion = async (selectVersion: VersionTarget) => {
+    if (saveDraft.current && !(await saveDraft.current())) return;
+    await handleSaveProject({ selectVersion });
   };
 
   const runAction = async (
     projectId: string,
-    payload: {
-      action:
-        | "script"
-        | "characters"
-        | "episodes"
-        | "scene"
-        | "storyboard"
-        | "optimize_prompts"
-        | "videos"
-        | "compose"
-        | "auto";
-      characterId?: string;
-      episodeId?: string;
-      shotId?: string;
-      forceRegenerate?: boolean;
-    },
+    payload: RunRequest,
     busyKey: string,
     nextStageOnSuccess?: PipelineStage
   ) => {
-    setBusyAction(busyKey);
+    setBusyAction("preview");
     setErrorBanner(null);
-    try {
-      const res = await fetch(
-        `/api/projects/${encodeURIComponent(projectId)}/run`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload),
-        }
-      );
+    const post = async (approval: { preview: true } | { confirmation: string }) => {
+      const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/run`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ...payload, ...approval }),
+      });
       const data = await res.json();
       if (data.project) {
         setProject(data.project);
+        if (!res.ok || data.continueAuto) setActiveStage(data.project.currentStage);
+        await refreshProjectList();
       }
-      if (!res.ok) {
-        setErrorBanner(data.error || "执行失败");
-      } else if (nextStageOnSuccess) {
-        setActiveStage(nextStageOnSuccess);
+      if (!res.ok) throw new Error(data.error || "执行失败");
+      return data;
+    };
+    try {
+      // Price the saved cast, prompts and durations, including edits made just
+      // before clicking the global one-click action.
+      if (saveDraft.current && !(await saveDraft.current())) return;
+      // The second review is only needed when the first model determines
+      // actual paid media quantities, e.g. shot durations or dialogue count.
+      for (;;) {
+        setBusyAction("preview");
+        const { estimate, confirmation } = await post({ preview: true });
+        const approved = await new Promise<boolean>((resolve) => setReview({ estimate, resolve }));
+        if (!approved) return;
+        setBusyAction(busyKey);
+        const result = await post({ confirmation });
+        if (!result.continueAuto) break;
       }
-      await refreshProjectList();
+      if (nextStageOnSuccess) setActiveStage(nextStageOnSuccess);
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : "网络请求失败");
     } finally {
@@ -260,7 +282,7 @@ export function DramaStudio() {
     },
     autoRunAfterCreate: boolean
   ) => {
-    setBusyAction(autoRunAfterCreate ? "auto" : "create");
+    setBusyAction("create");
     setErrorBanner(null);
     try {
       const res = await fetch("/api/projects", {
@@ -310,7 +332,7 @@ export function DramaStudio() {
       case "characters":
         return (
           project.characters.length > 0 &&
-          project.characters.every((c) => c.imageStatus === "completed")
+          project.characters.every((c) => c.imageAvailable)
         );
       case "episodes":
         return project.episodes.length > 0;
@@ -320,10 +342,10 @@ export function DramaStudio() {
         return Boolean(
           activeEpisode &&
             activeEpisode.shots.length > 0 &&
-            activeEpisode.shots.every((s) => s.videoStatus === "completed")
+            activeEpisode.shots.every(hasVideo)
         );
       case "compose":
-        return activeEpisode?.composed?.status === "completed";
+        return hasCut(activeEpisode?.composed) && !activeEpisode?.composed?.stale;
     }
   };
 
@@ -402,6 +424,7 @@ export function DramaStudio() {
 
           <button
             type="button"
+            disabled={Boolean(busyAction)}
             onClick={() => setViewMode("new")}
             className="inline-flex items-center gap-1.5 rounded-lg bg-[#171A24] px-3 py-1.5 text-xs text-[#CBD5E1] ring-1 ring-white/10 hover:bg-[#1F2330] hover:text-white"
           >
@@ -499,6 +522,7 @@ export function DramaStudio() {
               </span>
               <button
                 type="button"
+                disabled={Boolean(busyAction)}
                 onClick={() => setViewMode("new")}
                 title="新建短剧项目"
                 className="text-[#9CA3AF] hover:text-[#E5A03C]"
@@ -526,6 +550,7 @@ export function DramaStudio() {
                     >
                       <button
                         type="button"
+                        disabled={Boolean(busyAction)}
                         onClick={() => openProject(item.id)}
                         className="min-w-0 flex-1 text-left"
                       >
@@ -543,6 +568,7 @@ export function DramaStudio() {
                       </button>
                       <button
                         type="button"
+                        disabled={Boolean(busyAction)}
                         onClick={() => handleDeleteProject(item.id)}
                         title="删除项目"
                         className="ml-1 rounded p-1 text-[#6B7280] opacity-0 transition hover:text-[#F87171] group-hover:opacity-100"
@@ -593,6 +619,8 @@ export function DramaStudio() {
               />
             ) : (
               <div className="mx-auto max-w-6xl">
+                <AssetSummary project={project} episode={activeEpisode} busy={Boolean(busyAction)}
+                  onRestore={async (restoreRevision) => { await handleSaveProject({ restoreRevision }); }} />
                 {activeStage === "script" && (
                   <ScriptStage
                     project={project}
@@ -600,6 +628,7 @@ export function DramaStudio() {
                     onRunScript={() =>
                       runAction(project.id, { action: "script" }, "script")
                     }
+                    saveDraft={saveDraft}
                     onSaveProject={handleSaveProject}
                     onGoNext={() => setActiveStage("characters")}
                   />
@@ -607,6 +636,7 @@ export function DramaStudio() {
 
                 {activeStage === "characters" && (
                   <CharactersStage
+                    onSelectVersion={onSelectVersion}
                     project={project}
                     busyAction={busyAction}
                     onGenerateImages={(characterId) =>
@@ -616,6 +646,7 @@ export function DramaStudio() {
                         characterId ? `char:${characterId}` : "characters"
                       )
                     }
+                    saveDraft={saveDraft}
                     onSaveProject={handleSaveProject}
                     onGoNext={() => setActiveStage("episodes")}
                   />
@@ -628,16 +659,18 @@ export function DramaStudio() {
                     onGenerateEpisodes={() =>
                       runAction(project.id, { action: "episodes" }, "episodes")
                     }
+                    saveDraft={saveDraft}
                     onSaveProject={handleSaveProject}
-                    onSelectEpisodeForStoryboard={async (episodeId) => {
-                      await handleSaveProject({ activeEpisodeId: episodeId });
-                      setActiveStage("storyboard");
+                    onSelectEpisodeForStoryboard={async (episodeId, episodes) => {
+                      if (await handleSaveProject({ activeEpisodeId: episodeId, episodes })) setActiveStage("storyboard");
                     }}
                   />
                 )}
 
                 {activeStage === "storyboard" && (
                   <StoryboardStage
+                    settings={settings}
+                    onSelectVersion={onSelectVersion}
                     project={project}
                     activeEpisode={activeEpisode}
                     busyAction={busyAction}
@@ -665,6 +698,7 @@ export function DramaStudio() {
                         shotId ? `opt:${shotId}` : "optimize_prompts"
                       )
                     }
+                    saveDraft={saveDraft}
                     onSaveProject={handleSaveProject}
                     onGoNext={() => setActiveStage("videos")}
                   />
@@ -672,11 +706,11 @@ export function DramaStudio() {
 
                 {activeStage === "videos" && (
                   <VideosStage
+                    onSelectVersion={onSelectVersion}
                     project={project}
                     activeEpisode={activeEpisode}
                     busyAction={busyAction}
-                    videoProvider={settings.videoProvider}
-                    seedanceDraftMode={Boolean(settings.seedanceDraftMode)}
+                    settings={settings}
                     onSelectEpisode={(episodeId) =>
                       handleSaveProject({ activeEpisodeId: episodeId })
                     }
@@ -705,6 +739,7 @@ export function DramaStudio() {
 
                 {activeStage === "compose" && (
                   <ComposeStage
+                    onSelectVersion={onSelectVersion}
                     project={project}
                     activeEpisode={activeEpisode}
                     settings={settings}
@@ -770,6 +805,12 @@ export function DramaStudio() {
         </main>
       </div>
 
+      {review && (
+        <EstimateDialog estimate={review.estimate} onDecision={(approved) => {
+          setReview(null);
+          review.resolve(approved);
+        }} />
+      )}
       <SettingsModal
         open={settingsOpen}
         settings={settings}

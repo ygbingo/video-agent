@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useImperativeHandle, useState, type Ref } from "react";
 import { ArrowRight, RefreshCw, Save, Sparkles } from "lucide-react";
 import type { DramaProject, ScriptBible } from "@/lib/types";
 
@@ -8,7 +8,8 @@ interface ScriptStageProps {
   project: DramaProject;
   busyAction: string | null;
   onRunScript: () => Promise<void>;
-  onSaveProject: (patch: Partial<DramaProject>, logMsg?: string) => Promise<void>;
+  onSaveProject: (patch: Partial<DramaProject>, logMsg?: string) => Promise<boolean>;
+  saveDraft: Ref<() => Promise<boolean>>;
   onGoNext: () => void;
 }
 
@@ -17,6 +18,7 @@ export function ScriptStage({
   busyAction,
   onRunScript,
   onSaveProject,
+  saveDraft,
   onGoNext,
 }: ScriptStageProps) {
   const [premise, setPremise] = useState(project.premise);
@@ -35,7 +37,7 @@ export function ScriptStage({
   };
 
   const handleSave = async () => {
-    await onSaveProject(
+    const saved = await onSaveProject(
       {
         premise,
         title: script?.title || project.title,
@@ -43,8 +45,11 @@ export function ScriptStage({
       },
       "人工保存了剧本圣经与视觉指导修改"
     );
-    setDirty(false);
+    if (saved) setDirty(false);
+    return saved;
   };
+
+  useImperativeHandle(saveDraft, () => async () => !dirty || handleSave());
 
   const isRunning = busyAction === "script" || busyAction === "auto";
 
@@ -89,7 +94,7 @@ export function ScriptStage({
           {script && (
             <button
               type="button"
-              onClick={onGoNext}
+              onClick={async () => { if (!dirty || await handleSave()) onGoNext(); }}
               className="inline-flex items-center gap-1.5 rounded-xl bg-[#191D29] px-3.5 py-2 text-xs font-medium text-[#E2E8F0] ring-1 ring-white/10 hover:bg-[#232838]"
             >
               人物形象

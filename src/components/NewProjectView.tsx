@@ -245,10 +245,10 @@ export function NewProjectView({ onCreate, busy }: NewProjectViewProps) {
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
-            <div className="flex items-center gap-2 text-xs text-[#6B7280]">
-              <Film className="h-4 w-4 text-[#E5A03C]/80" />
+            <div className="flex max-w-sm items-start gap-2 text-xs leading-5 text-[#9CA3AF]">
+              <Film className="mt-0.5 h-4 w-4 shrink-0 text-[#E5A03C]/80" />
               <span>
-                支持每步人工精修与单镜头重绘，也支持一键全自动端到端出片
+                一键成片会先保存项目，再显示首集费用和耗时估算。确认后才开始生成，取消仍保留项目。
               </span>
             </div>
             <div className="flex flex-wrap items-center gap-2.5">
@@ -268,7 +268,7 @@ export function NewProjectView({ onCreate, busy }: NewProjectViewProps) {
                 className="inline-flex items-center gap-2 rounded-xl bg-[#E5A03C] px-5 py-2.5 text-sm font-semibold text-[#0B0C10] transition hover:bg-[#F1B355] disabled:opacity-40"
               >
                 <Wand2 className="h-4 w-4" />
-                {busy ? "正在启动 Agent..." : "创建并一键全自动成片"}
+                {busy ? "正在立项…" : "立项并查看成片估算"}
               </button>
             </div>
           </div>

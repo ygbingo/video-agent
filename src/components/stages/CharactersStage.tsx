@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useImperativeHandle, useState, type Ref } from "react";
 import {
   ArrowRight,
   CheckCircle2,
@@ -13,11 +13,16 @@ import {
 } from "lucide-react";
 import type { CharacterProfile, DramaProject } from "@/lib/types";
 
+import { characterImpact, type VersionTarget } from "@/lib/versions";
+import { VersionPicker } from "../VersionPicker";
+
 interface CharactersStageProps {
+  onSelectVersion: (target: VersionTarget) => Promise<void>;
   project: DramaProject;
   busyAction: string | null;
   onGenerateImages: (characterId?: string) => Promise<void>;
-  onSaveProject: (patch: Partial<DramaProject>, logMsg?: string) => Promise<void>;
+  onSaveProject: (patch: Partial<DramaProject>, logMsg?: string) => Promise<boolean>;
+  saveDraft: Ref<() => Promise<boolean>>;
   onGoNext: () => void;
 }
 
@@ -25,7 +30,9 @@ export function CharactersStage({
   project,
   busyAction,
   onGenerateImages,
+  onSelectVersion,
   onSaveProject,
+  saveDraft,
   onGoNext,
 }: CharactersStageProps) {
   const [characters, setCharacters] = useState<CharacterProfile[]>(
@@ -71,27 +78,14 @@ export function CharactersStage({
   };
 
   const handleSave = async () => {
-    await onSaveProject({ characters }, "保存了角色档案与外貌一致性提示词修改");
-    setDirty(false);
+    const saved = await onSaveProject({ characters }, "保存了角色档案与外貌一致性提示词修改");
+    if (saved) setDirty(false);
+    return saved;
   };
 
-  const handleRegenerateOne = async (charId: string) => {
-    if (dirty) {
-      await onSaveProject({ characters }, "重绘角色前自动保存外貌提示词");
-      setDirty(false);
-    }
-    await onGenerateImages(charId);
-  };
+  useImperativeHandle(saveDraft, () => async () => !dirty || handleSave());
 
-  const handleGenerateAll = async () => {
-    if (dirty) {
-      await onSaveProject({ characters }, "批量生图前自动保存角色档案");
-      setDirty(false);
-    }
-    await onGenerateImages();
-  };
-
-  const completedCount = characters.filter((c) => c.imageStatus === "completed").length;
+  const completedCount = characters.filter((c) => c.imageAvailable).length;
 
   return (
     <div className="space-y-5 animate-stage-enter">
@@ -101,7 +95,7 @@ export function CharactersStage({
             STAGE 02 · CHARACTER CASTING (SEEDREAM)
           </div>
           <h2 className="mt-0.5 text-xl font-semibold text-white">
-            人物形象定妆照（视频一致性参考锚点）
+            人物形象定妆照
           </h2>
         </div>
 
@@ -128,7 +122,7 @@ export function CharactersStage({
           <button
             type="button"
             disabled={Boolean(busyAction) || characters.length === 0}
-            onClick={handleGenerateAll}
+            onClick={() => onGenerateImages()}
             className="inline-flex items-center gap-1.5 rounded-xl bg-[#E5A03C] px-4 py-2 text-xs font-semibold text-[#0B0C10] hover:bg-[#F1B355] disabled:opacity-50"
           >
             {busyAction === "characters" || busyAction === "auto" ? (
@@ -136,12 +130,12 @@ export function CharactersStage({
             ) : (
               <ImageIcon className="h-3.5 w-3.5" />
             )}
-            批量生成人物定妆照 ({completedCount}/{characters.length})
+            全部生成 · {characters.length} 张（当前可用 {completedCount} 张）
           </button>
           {characters.length > 0 && (
             <button
               type="button"
-              onClick={onGoNext}
+              onClick={async () => { if (!dirty || await handleSave()) onGoNext(); }}
               className="inline-flex items-center gap-1.5 rounded-xl bg-[#191D29] px-3.5 py-2 text-xs font-medium text-[#E2E8F0] ring-1 ring-white/10 hover:bg-[#232838]"
             >
               分集剧情
@@ -151,6 +145,9 @@ export function CharactersStage({
         </div>
       </div>
 
+      <p className="text-xs leading-relaxed text-[#CBD5E1]">
+        当前版本用于后续生成。请在分镜中选择出镜人物，开启人物参考后可随镜头提交定妆图。首帧接力仅传尾帧，演示图仅供预览。参考图无法保证跨镜一致。
+      </p>
       {characters.length === 0 ? (
         <div className="flex flex-col items-center justify-center rounded-2xl bg-[#141720] px-6 py-16 text-center ring-1 ring-white/8">
           <UserCircle2 className="mb-3 h-9 w-9 text-[#6B7280]" />
@@ -173,7 +170,7 @@ export function CharactersStage({
               >
                 {/* Portrait preview area */}
                 <div className="relative aspect-[3/4] w-full overflow-hidden bg-[#0D0F15]">
-                  {ch.imageUrl ? (
+                  {ch.imageUrl && (ch.mockPreview || (ch.imageAvailable && !ch.imageRemoteOnly)) ? (
                     // eslint-disable-next-line @next/next/no-img-element
                     <img
                       src={ch.imageUrl}
@@ -192,7 +189,7 @@ export function CharactersStage({
                         {ch.name.slice(0, 1)}
                       </div>
                       <span className="text-xs text-[#9CA3AF]">
-                        尚未生成定妆照
+                        {ch.imageRemoteOnly ? "仅远程参考，未验证可访问性" : ch.imageUrl ? "定妆文件缺失或格式不可用" : "尚未生成定妆照"}
                       </span>
                     </div>
                   )}
@@ -210,10 +207,10 @@ export function CharactersStage({
                     </span>
 
                     <div className="flex items-center gap-1.5">
-                      {ch.imageStatus === "completed" && (
+                      {ch.imageAvailable && (
                         <span className="inline-flex items-center gap-1 rounded-md bg-black/70 px-2 py-0.5 text-[11px] text-[#34D399] backdrop-blur-md">
                           <CheckCircle2 className="h-3 w-3" />
-                          参考锚点就绪
+                          当前参考
                         </span>
                       )}
                       <button
@@ -239,6 +236,17 @@ export function CharactersStage({
 
                 {/* Editable character details */}
                 <div className="flex flex-1 flex-col gap-3 p-4">
+                  <div className="break-all text-xs text-[#CBD5E1]">
+                    {ch.imageSource || (ch.imageUrl || ch.imageAvailable ? "定妆来源未知" : "暂无定妆")}
+                    {ch.mockPreview ? " · 仅演示" : ch.imageAvailable && !ch.imageRemoteOnly ? " · 本地可用" : ""}
+                  </div>
+                  <VersionPicker
+                    target={{ kind: "character", characterId: ch.id }}
+                    options={(ch.imageVersions || []).map((v) => [v.imageSource || "来源未知",
+                      v.imageCreatedAt && new Date(v.imageCreatedAt).toLocaleString("zh-CN")].filter(Boolean).join(" · "))}
+                    onSelect={onSelectVersion} disabled={!!busyAction || dirty}
+                    impact={characterImpact(project, ch.id)}
+                  />
                   <div className="grid grid-cols-2 gap-2">
                     <input
                       value={ch.name}
@@ -268,6 +276,11 @@ export function CharactersStage({
                     />
                   </div>
 
+                  <label className="text-[11px] text-[#9CA3AF]">
+                    服装与道具
+                    <input className="mt-1 w-full rounded-lg bg-[#0D0F15] p-2 text-xs text-[#CBD5E1] ring-1 ring-white/10"
+                      value={ch.costumeNotes || ""} onChange={(e) => updateChar(ch.id, { costumeNotes: e.target.value })} />
+                  </label>
                   {ch.imageError && (
                     <div className="rounded-lg bg-[#F87171]/10 px-2.5 py-2 text-[11px] text-[#F87171]">
                       {ch.imageError}
@@ -277,7 +290,7 @@ export function CharactersStage({
                   <button
                     type="button"
                     disabled={Boolean(busyAction)}
-                    onClick={() => handleRegenerateOne(ch.id)}
+                    onClick={() => onGenerateImages(ch.id)}
                     className="mt-auto inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-[#1C202C] py-2 text-xs font-medium text-[#E5A03C] ring-1 ring-[#E5A03C]/30 transition hover:bg-[#E5A03C] hover:text-[#0B0C10] disabled:opacity-45"
                   >
                     <RefreshCw

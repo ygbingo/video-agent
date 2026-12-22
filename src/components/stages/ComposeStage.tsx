@@ -10,6 +10,9 @@ import {
   Scissors,
 } from "lucide-react";
 import type { DramaProject, Episode, ProviderSettings } from "@/lib/types";
+import { hasCut, hasVideo, pendingId, videoSource } from "@/lib/assets";
+import type { VersionTarget } from "@/lib/versions";
+import { VersionPicker } from "../VersionPicker";
 
 interface ComposeStageProps {
   project: DramaProject;
@@ -19,6 +22,7 @@ interface ComposeStageProps {
   onSelectEpisode: (episodeId: string) => void;
   onUpdateSettings: (patch: Partial<ProviderSettings>) => Promise<void>;
   onCompose: (episodeId: string) => Promise<void>;
+  onSelectVersion: (target: VersionTarget) => Promise<void>;
 }
 
 export function ComposeStage({
@@ -29,15 +33,15 @@ export function ComposeStage({
   onSelectEpisode,
   onUpdateSettings,
   onCompose,
+  onSelectVersion,
 }: ComposeStageProps) {
-  const shots = activeEpisode?.shots || [];
-  const readyShots = shots.filter((s) => s.videoStatus === "completed");
+  const shots = (activeEpisode?.shots || []).slice().sort((a, b) => a.shotNumber - b.shotNumber);
+  const readyShots = shots.filter(hasVideo);
+  const missing = shots.filter((s) => !hasVideo(s));
   const composed = activeEpisode?.composed;
+  const playable = hasCut(composed);
   const isVertical = project.aspectRatio === "9:16";
-  const isComposing =
-    composed?.status === "generating" ||
-    busyAction === "compose" ||
-    busyAction === "auto";
+  const isComposing = busyAction === "compose";
 
   return (
     <div className="space-y-5 animate-stage-enter">
@@ -63,9 +67,8 @@ export function ComposeStage({
             ) : (
               <Scissors className="h-3.5 w-3.5" />
             )}
-            {composed?.status === "completed"
-              ? "重新拼接导出成片"
-              : `拼接第 ${activeEpisode.episodeNumber} 集成片 (${readyShots.length} 片段)`}
+            {playable ? "重新合成" : `拼接第 ${activeEpisode.episodeNumber} 集`}
+            （{readyShots.length}/{shots.length} 镜）
           </button>
         )}
       </div>
@@ -77,6 +80,7 @@ export function ComposeStage({
             <button
               key={ep.id}
               type="button"
+              disabled={Boolean(busyAction)}
               onClick={() => onSelectEpisode(ep.id)}
               className={`rounded-lg px-3 py-1.5 text-xs font-medium transition ${
                 ep.id === activeEpisode?.id
@@ -85,7 +89,7 @@ export function ComposeStage({
               }`}
             >
               第{ep.episodeNumber}集 · {ep.title}
-              {ep.composed?.status === "completed" ? " ✓" : ""}
+              {hasCut(ep.composed) ? ep.composed?.stale ? " · 待复核" : " · 有成片" : ""}
             </button>
           ))}
         </div>
@@ -100,7 +104,7 @@ export function ComposeStage({
                 isVertical ? "aspect-[9/16] w-full max-w-[330px]" : "aspect-video w-full"
               }`}
             >
-              {composed?.videoUrl && composed.status === "completed" ? (
+              {playable && composed?.videoUrl ? (
                 <video
                   key={composed.videoUrl}
                   src={composed.videoUrl}
@@ -122,11 +126,11 @@ export function ComposeStage({
                 <div className="flex h-full flex-col items-center justify-center p-6 text-center">
                   <Film className="mb-3 h-10 w-10 text-[#374151]" />
                   <div className="text-sm font-medium text-[#E2E8F0]">
-                    {isComposing ? "FFmpeg 正在拼接合成成片..." : "主监视器待出片"}
+                    {composed?.status === "completed" ? "成片文件缺失或不可用" : "主监视器待出片"}
                   </div>
                   <p className="mt-1.5 text-xs text-[#6B7280]">
                     {readyShots.length > 0
-                      ? `已准备 ${readyShots.length} 个分段视频，点击右侧或顶部按钮一键拼接`
+                      ? `可拼接 ${readyShots.length} 个片段`
                       : "请先在「分段视频」阶段生成至少 1 个镜头视频"}
                   </p>
                 </div>
@@ -142,16 +146,19 @@ export function ComposeStage({
               )}
             </div>
 
-            {composed?.status === "completed" && composed.videoUrl && (
+            {playable && composed?.videoUrl && (
               <div className="mt-4 flex w-full flex-wrap items-center justify-between gap-3 rounded-xl bg-[#171A24] px-4 py-3 ring-1 ring-white/8">
-                <div className="flex items-center gap-2 text-xs text-[#34D399]">
+                <div className="flex items-center gap-2 text-xs text-[#CBD5E1]">
                   <CheckCircle2 className="h-4 w-4" />
                   <span>
-                    成片已导出 · 总时长 {composed.durationSec}s
+                    {composed.source || "成片来源未知"}
+                    {composed.composedAt && ` · ${new Date(composed.composedAt).toLocaleString("zh-CN")}`}
+                    {composed.durationSec != null && ` · ${composed.durationSec}s`}
+                    {composed.shotPaths ? ` · ${composed.shotPaths.length} 个片段` : " · 镜头版本未知"}
                     {composed.options?.burnSubtitles ? " · 已烧录硬字幕" : ""}
                   </span>
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   {composed.subtitleUrl && (
                     <a
                       href={`${composed.subtitleUrl}?download=1`}
@@ -172,9 +179,29 @@ export function ComposeStage({
               </div>
             )}
 
-            {composed?.status === "failed" && composed.error && (
+            {playable && composed?.stale && (
+              <p className="mt-3 w-full text-xs leading-relaxed text-[#FDE68A]">
+                镜头已变更或缺失，当前成片可能与所选片段不符。请核对后重新合成。
+              </p>
+            )}
+            {activeEpisode && activeEpisode.composedVersions?.length ? (
+              <div className="mt-3 w-full">
+                <VersionPicker
+                  key={activeEpisode.id}
+                  options={activeEpisode.composedVersions.map((v) =>
+                    [v.composedAt ? new Date(v.composedAt).toLocaleString("zh-CN") : "时间未知",
+                      v.source || "来源未知", v.durationSec != null && `${v.durationSec}s`].filter(Boolean).join(" · ")
+                  )}
+                  target={{ kind: "compose", episodeId: activeEpisode.id }}
+                  onSelect={onSelectVersion}
+                  disabled={Boolean(busyAction)}
+                  impact="同时切换该版字幕，当前分段视频不变。"
+                />
+              </div>
+            ) : null}
+            {composed?.error && (
               <div className="mt-4 w-full rounded-xl bg-[#F87171]/10 px-4 py-3 text-xs text-[#F87171]">
-                合成失败：{composed.error}
+                上次合成失败。{playable && "已保留原成片。"}{composed.error}
               </div>
             )}
           </div>
@@ -201,6 +228,7 @@ export function ComposeStage({
                     <button
                       key={opt.value}
                       type="button"
+                      disabled={Boolean(busyAction)}
                       onClick={() =>
                         onUpdateSettings({ transitionType: opt.value })
                       }
@@ -222,6 +250,7 @@ export function ComposeStage({
                 </label>
                 <select
                   value={settings.ttsProvider}
+                  disabled={Boolean(busyAction)}
                   onChange={(e) =>
                     onUpdateSettings({
                       ttsProvider: e.target.value as ProviderSettings["ttsProvider"],
@@ -241,6 +270,7 @@ export function ComposeStage({
                 </span>
                 <input
                   type="checkbox"
+                  disabled={Boolean(busyAction)}
                   checked={settings.burnSubtitles}
                   onChange={(e) =>
                     onUpdateSettings({ burnSubtitles: e.target.checked })
@@ -254,12 +284,18 @@ export function ComposeStage({
           {/* Timeline Sequence Strip */}
           <div className="rounded-2xl bg-[#141720] p-5 ring-1 ring-white/8">
             <div className="mb-3 flex items-center justify-between text-xs">
-              <span className="font-medium text-white">本集拼接时间线序列</span>
+              <span className="font-medium text-white">下次合成使用的镜头</span>
               <span className="font-mono-code text-[#9CA3AF]">
                 {readyShots.length} / {shots.length} 片段就绪
               </span>
             </div>
 
+            {missing.length > 0 && (
+              <p className="mb-3 text-xs leading-relaxed text-[#FDE68A]">
+                {missing.map((s) => `#${s.shotNumber}`).join("、")} 暂无可用片段。
+                {readyShots.length > 0 && "现在合成将跳过这些镜头。"}
+              </p>
+            )}
             <div className="space-y-2">
               {shots.map((s) => (
                 <div
@@ -277,15 +313,21 @@ export function ComposeStage({
                       <div className="truncate text-[11px] text-[#6B7280]">
                         {s.dialogue || s.shotSize}
                       </div>
+                      <div className="break-words text-[11px] text-[#9CA3AF]">
+                        {hasVideo(s) ? videoSource(s.videoInput)
+                          : s.videoStatus === "completed" ? "文件缺失" : "暂无片段"}
+                        {pendingId(s) && " · 新任务待续查"}
+                      </div>
+                      {s.videoWarning && <p className="text-[11px] text-[#FDE68A]">{s.videoWarning}</p>}
                     </div>
                   </div>
                   <div className="flex shrink-0 items-center gap-2">
                     <span className="font-mono-code text-[11px] text-[#9CA3AF]">
-                      {s.durationSec}s
+                      计划 {s.durationSec}s
                     </span>
                     <span
                       className={`h-2 w-2 rounded-full ${
-                        s.videoStatus === "completed"
+                        hasVideo(s)
                           ? "bg-[#34D399]"
                           : s.videoStatus === "failed"
                             ? "bg-[#F87171]"

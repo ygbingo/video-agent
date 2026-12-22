@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useImperativeHandle, useState, type Ref } from "react";
 import {
   ArrowRight,
   Flame,
@@ -10,14 +10,16 @@ import {
   Sparkles,
   Zap,
 } from "lucide-react";
+import { hasVideo } from "@/lib/assets";
 import type { DramaProject, Episode } from "@/lib/types";
 
 interface EpisodesStageProps {
   project: DramaProject;
   busyAction: string | null;
   onGenerateEpisodes: () => Promise<void>;
-  onSaveProject: (patch: Partial<DramaProject>, logMsg?: string) => Promise<void>;
-  onSelectEpisodeForStoryboard: (episodeId: string) => void;
+  onSaveProject: (patch: Partial<DramaProject>, logMsg?: string) => Promise<boolean>;
+  saveDraft: Ref<() => Promise<boolean>>;
+  onSelectEpisodeForStoryboard: (episodeId: string, edits?: Episode[]) => void;
 }
 
 export function EpisodesStage({
@@ -25,6 +27,7 @@ export function EpisodesStage({
   busyAction,
   onGenerateEpisodes,
   onSaveProject,
+  saveDraft,
   onSelectEpisodeForStoryboard,
 }: EpisodesStageProps) {
   const [episodes, setEpisodes] = useState<Episode[]>(project.episodes);
@@ -43,9 +46,12 @@ export function EpisodesStage({
   };
 
   const handleSave = async () => {
-    await onSaveProject({ episodes }, "保存了分集剧情与卡点悬念修改");
-    setDirty(false);
+    const saved = await onSaveProject({ episodes }, "保存了分集剧情与卡点悬念修改");
+    if (saved) setDirty(false);
+    return saved;
   };
+
+  useImperativeHandle(saveDraft, () => async () => !dirty || handleSave());
 
   const isRunning = busyAction === "episodes" || busyAction === "auto";
 
@@ -111,9 +117,7 @@ export function EpisodesStage({
       ) : (
         <div className="space-y-4">
           {episodes.map((ep) => {
-            const doneShots = ep.shots.filter(
-              (s) => s.videoStatus === "completed"
-            ).length;
+            const doneShots = ep.shots.filter(hasVideo).length;
 
             return (
               <div
@@ -134,14 +138,11 @@ export function EpisodesStage({
 
                   <div className="flex items-center gap-3">
                     <span className="text-xs font-mono-code text-[#9CA3AF]">
-                      镜头 {doneShots}/{ep.shots.length || project.shotsPerEpisode}
+                      可用片段 {doneShots}/{ep.shots.length || project.shotsPerEpisode}
                     </span>
                     <button
                       type="button"
-                      onClick={async () => {
-                        if (dirty) await handleSave();
-                        onSelectEpisodeForStoryboard(ep.id);
-                      }}
+                      onClick={() => onSelectEpisodeForStoryboard(ep.id, dirty ? episodes : undefined)}
                       className="inline-flex items-center gap-1.5 rounded-xl bg-[#1D2230] px-3.5 py-2 text-xs font-medium text-[#E5A03C] ring-1 ring-[#E5A03C]/30 hover:bg-[#E5A03C] hover:text-[#0B0C10]"
                     >
                       进入本集分镜
