@@ -1,5 +1,8 @@
 import fs from "fs/promises";
 import path from "path";
+import { randomUUID } from "crypto";
+import { visualDirection, characterLook } from "../references";
+import { IMAGE_SIZE } from "../seedance";
 import { buildAssetApiUrl, getProjectAssetDir } from "../storage";
 import type {
   CharacterProfile,
@@ -43,8 +46,8 @@ export async function generateCharacterImage(
   }
 
   const fullPrompt = [
-    character.appearancePrompt,
-    project.script?.visualBible ? `整体美术风格：${project.script.visualBible}` : "",
+    characterLook(character),
+    visualDirection(project),
     "角色定妆照，高清晰度，五官端正稳定，适合作为视频生成人物参考图，无文字水印",
   ]
     .filter(Boolean)
@@ -53,7 +56,7 @@ export async function generateCharacterImage(
   const payload: Record<string, unknown> = {
     model,
     prompt: fullPrompt,
-    size: "1024x1024",
+    size: IMAGE_SIZE,
     response_format: "url",
   };
 
@@ -84,7 +87,7 @@ export async function generateCharacterImage(
     throw new Error("生图 API 未返回图片数据");
   }
 
-  const fileName = `${character.id}_${Date.now()}.png`;
+  const fileName = `${randomUUID()}.png`;
   const absPath = path.join(dir, fileName);
 
   if (first.b64_json) {
@@ -181,7 +184,7 @@ async function generateMockCharacterPortrait(
   <rect x="0" y="610" width="768" height="414" fill="url(#fadeBottom)"/>
 
   <!-- Top framing accent below UI overlay badges -->
-  <text x="58" y="136" font-family="ui-monospace, Menlo, monospace" font-size="16" fill="${accent}" fill-opacity="0.72" letter-spacing="2.5">SEEDREAM CASTING SHEET</text>
+  <text x="58" y="136" font-family="ui-monospace, Menlo, monospace" font-size="16" fill="${accent}" fill-opacity="0.72" letter-spacing="2.5">MOCK CASTING SHEET</text>
   <text x="710" y="136" text-anchor="end" font-family="PingFang SC, sans-serif" font-size="16" fill="#94A3B8">${safeDrama}</text>
 
   <!-- Character typography -->
@@ -192,10 +195,10 @@ async function generateMockCharacterPortrait(
   <text x="58" y="848" font-family="PingFang SC, sans-serif" font-size="24" fill="#CBD5E1">${safeIdentity}</text>
   <line x1="58" y1="882" x2="710" y2="882" stroke="#334155" stroke-width="1"/>
   <text x="58" y="922" font-family="PingFang SC, sans-serif" font-size="20" fill="#94A3B8">${safeCostume}</text>
-  <text x="58" y="958" font-family="ui-monospace, Menlo, monospace" font-size="15" fill="#64748B">ID: ${escapeXml(character.id)} · REF ANCHOR READY</text>
+  <text x="58" y="958" font-family="ui-monospace, Menlo, monospace" font-size="15" fill="#64748B">ID: ${escapeXml(character.id)} · MOCK PREVIEW ONLY</text>
 </svg>`;
 
-  const fileName = `${character.id}_${Date.now()}.svg`;
+  const fileName = `${randomUUID()}.svg`;
   const absPath = path.join(dir, fileName);
   await fs.writeFile(absPath, svg, "utf-8");
 
@@ -236,9 +239,9 @@ export async function generateEpisodeSceneImage(
   <text x="64" y="84" font-family="ui-monospace, Menlo, monospace" font-size="16" fill="#E5A03C" letter-spacing="3">SCENE ANCHOR · EP ${String(episode.episodeNumber).padStart(2, "0")}</text>
   <text x="896" y="84" text-anchor="end" font-family="PingFang SC, sans-serif" font-size="16" fill="#94A3B8">${safeDrama}</text>
   <text x="480" y="268" text-anchor="middle" font-family="PingFang SC, Hiragino Sans GB, sans-serif" font-size="40" font-weight="700" fill="#F8FAFC">${safeLoc}</text>
-  <text x="480" y="318" text-anchor="middle" font-family="PingFang SC, sans-serif" font-size="20" fill="#CBD5E1">全集统一主场景参考锚点 · 锁定空间陈设与电影光影</text>
+  <text x="480" y="318" text-anchor="middle" font-family="PingFang SC, sans-serif" font-size="20" fill="#CBD5E1">本地主场景演示图 · 仅供预览</text>
 </svg>`;
-    const fileName = `${episode.id}_scene_${Date.now()}.svg`;
+    const fileName = `${randomUUID()}.svg`;
     await fs.writeFile(path.join(dir, fileName), svg, "utf-8");
     const relPath = `assets/scenes/${fileName}`;
     return {
@@ -262,7 +265,7 @@ export async function generateEpisodeSceneImage(
   const fullPrompt = [
     episode.sceneAnchorPrompt ||
       `${episode.primaryLocation || "电影室内主场景"}，全景空镜`,
-    project.script?.visualBible ? `统一美术风格：${project.script.visualBible}` : "",
+    visualDirection(project),
     "无人空镜电影布景参考图，锁定空间结构、光源与色调，无人物、无文字水印",
   ]
     .filter(Boolean)
@@ -271,7 +274,7 @@ export async function generateEpisodeSceneImage(
   const payload: Record<string, unknown> = {
     model,
     prompt: fullPrompt,
-    size: "1024x1024",
+    size: IMAGE_SIZE,
     response_format: "url",
   };
   if (isArk) payload.watermark = false;
@@ -296,7 +299,7 @@ export async function generateEpisodeSceneImage(
   const first = json.data?.[0];
   if (!first) throw new Error("主场景生图 API 未返回图片数据");
 
-  const fileName = `${episode.id}_scene_${Date.now()}.png`;
+  const fileName = `${randomUUID()}.png`;
   const absPath = path.join(dir, fileName);
 
   if (first.b64_json) {

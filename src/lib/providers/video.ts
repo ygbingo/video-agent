@@ -1,11 +1,22 @@
 import fs from "fs/promises";
 import path from "path";
+import { randomUUID } from "crypto";
 import { execFile } from "child_process";
 import { promisify } from "util";
 import { buildAssetApiUrl, getProjectAssetDir, getProjectDir } from "../storage";
 import { hasFfmpegFilter, resolveFfmpegBin } from "../ffmpeg-bin";
+import { inspectLocalImage, localFile } from "../media";
+import {
+  castForShot,
+  characterLook,
+  isUsableRemoteImage,
+  planShotReferences,
+  visualDirection,
+  type ReferenceImage,
+} from "../references";
+import { seedanceBaseUrl, seedanceOutput } from "../seedance";
 import type {
-  CharacterProfile,
+  VideoInputRecord,
   DramaProject,
   Episode,
   ProviderSettings,
@@ -20,7 +31,12 @@ export interface ShotVideoResult {
   remoteVideoUrl?: string;
   lastFrameUrl?: string;
   videoTaskId?: string;
+  input?: VideoInputRecord;
+  completionTokens?: number;
 }
+
+// Terminal responses are distinct from polling or download interruptions.
+export class SeedanceTaskFailed extends Error {}
 
 const MAC_CJK_FONTS = [
   "/System/Library/Fonts/PingFang.ttc",
@@ -62,71 +78,17 @@ function wrapTextLines(text: string, maxCharsPerLine: number): string[] {
   return lines;
 }
 
-interface ResolvedReference {
-  url: string;
-  label: string;
-  source: "remote" | "local_base64";
-}
-
-function isSignedUrlExpired(url: string): boolean {
-  try {
-    const parsed = new URL(url);
-    const dateParam = parsed.searchParams.get("X-Tos-Date");
-    const expiresParam = parsed.searchParams.get("X-Tos-Expires");
-    if (!dateParam || !expiresParam) return false;
-    // Parse YYYYMMDDTHHMMSSZ
-    const m = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/.exec(dateParam);
-    if (!m) return false;
-    const issuedMs = Date.UTC(
-      Number(m[1]),
-      Number(m[2]) - 1,
-      Number(m[3]),
-      Number(m[4]),
-      Number(m[5]),
-      Number(m[6])
-    );
-    const ttlMs = Number(expiresParam) * 1000;
-    // Treat as expired 10 minutes before actual expiry to avoid mid-poll failure
-    return Date.now() >= issuedMs + ttlMs - 10 * 60 * 1000;
-  } catch {
-    return false;
-  }
-}
-
 function assembleSeedancePrompt(
   project: DramaProject,
   episode: Episode,
   shot: ShotItem,
-  characters: CharacterProfile[],
   hasPrevFrame: boolean,
-  references: ResolvedReference[]
+  references: ReferenceImage[]
 ): string {
-  const involved = characters.filter((c) => shot.characterIds.includes(c.id));
-  const hasReferenceImages = references.length > 0;
-
-  let charDesc = "";
-  if (hasReferenceImages) {
-    // Explicitly map Image1/Image2/Image3 to exact roles + concise costume anchor
-    // (short enough to preserve dynamic motion, specific enough to prevent character swap!)
-    const mapping = references
-      .map((r, idx) => `参考图${idx + 1}=${r.label}`)
-      .join("；");
-    const anchors = involved
-      .map((c) => `${c.name}（${c.costumeNotes || c.role}）`)
-      .join("、");
-    charDesc = `【参考图精准绑定】${mapping}。严格锁定各角色参考图的面容、发型与核心服饰（${anchors}），绝不互换服装或改脸，同时肢体动作完全舒展流畅。`;
-  } else if (hasPrevFrame) {
-    const anchors = involved
-      .map((c) => `${c.name}（${c.costumeNotes || c.role}）`)
-      .join("、");
-    charDesc = anchors
-      ? `画面主体严格延续首帧中的${anchors}外观与服饰，肢体舒展流畅。`
-      : "";
-  } else {
-    charDesc = involved
-      .map((c) => `${c.name}（${c.appearancePrompt}）`)
-      .join("；");
-  }
+  const characterNotes = castForShot(project, shot).map(characterLook).join("；");
+  const mapping = references
+    .map((ref, index) => `参考图${index + 1}=${ref.label}`)
+    .join("；");
 
   const dialogueMode =
     shot.dialogueMode ||
@@ -143,24 +105,15 @@ function assembleSeedancePrompt(
     }
   }
 
-  const continuityCue = hasPrevFrame
-    ? "【首帧无缝接力】动作严格顺接首帧姿态与空间光线自然延续发力，不跳切、不僵硬停顿。"
-    : `【场景空间】「${shot.location || episode.primaryLocation || "主场景"}」，保持与参考场景一致的光影与材质。`;
-
-  const coreMotion = shot.seedancePrompt?.trim()
-    ? `【运镜与动作时间轴】\n${shot.seedancePrompt.trim()}`
-    : `【运镜与景别】${shot.shotSize}，${shot.cameraMovement}，动作过程流畅有爆发力与物理碰撞反馈。\n【核心动态】${shot.visualPrompt}`;
-
-  const compactStyle =
-    hasPrevFrame || hasReferenceImages
-      ? project.visualStyle
-      : project.script?.visualBible || project.visualStyle;
-
   return [
-    coreMotion,
-    continuityCue,
-    charDesc,
-    `【光影与画风】${shot.lightingAndMood}；${compactStyle}`,
+    `【本镜画面】${shot.visualPrompt}`,
+    `【运镜与景别】${shot.shotSize}，${shot.cameraMovement}`,
+    shot.seedancePrompt?.trim() && `【运镜与动作时间轴】\n${shot.seedancePrompt.trim()}`,
+    `【场景空间】${shot.location || episode.primaryLocation || "主场景"}`,
+    hasPrevFrame && "【首帧接力】从首帧姿态自然衔接动作，延续空间和光影。",
+    mapping && `【图片对应】${mapping}。有定妆图的人物优先按对应图片呈现面容、发型和服饰，不互换角色。`,
+    characterNotes && `【本镜人物】${characterNotes}。以本镜名单为准，人物描述仅用于外貌、服装和道具，动作和构图遵循本镜分镜。`,
+    `【统一画风与本镜光影】${visualDirection(project)}；${shot.lightingAndMood}`,
     dialogueCue,
     shot.audioPrompt ? `【音效与节奏】${shot.audioPrompt}` : "",
     "【动态与安全约束】物理运动自然顺滑、电影级动态模糊、骨骼结构严谨无穿模无卡顿；完全原创虚构角色与场景，无商标无水印文字。",
@@ -169,164 +122,81 @@ function assembleSeedancePrompt(
     .join("\n");
 }
 
-async function resolveImageAsUrlOrDataUri(
-  projectId: string,
-  remoteUrl?: string,
-  localRelPath?: string
-): Promise<{ url: string; source: "remote" | "local_base64" } | null> {
-  if (remoteUrl && /^https?:\/\//i.test(remoteUrl) && !isSignedUrlExpired(remoteUrl)) {
-    return { url: remoteUrl, source: "remote" };
+async function resolveImage(projectId: string, image: ReferenceImage) {
+  const mime = await inspectLocalImage(projectId, image.localPath);
+  if (image.localPath && mime) {
+    const buf = await fs.readFile(path.join(getProjectDir(projectId), image.localPath));
+    return { url: `data:image/${mime};base64,${buf.toString("base64")}`, source: "本地" };
   }
-  if (localRelPath && /\.(png|jpe?g|webp)$/i.test(localRelPath)) {
-    try {
-      const abs = path.join(getProjectDir(projectId), localRelPath);
-      const buf = await fs.readFile(abs);
-      // Detect real image magic bytes (Seedream sometimes returns JPEG saved with .png ext)
-      const isJpeg = buf[0] === 0xff && buf[1] === 0xd8;
-      const isPng = buf[0] === 0x89 && buf[1] === 0x50;
-      const isWebp = buf.slice(0, 4).toString("ascii") === "RIFF";
-      const mime = isJpeg ? "jpeg" : isPng ? "png" : isWebp ? "webp" : "png";
-      return {
-        url: `data:image/${mime};base64,${buf.toString("base64")}`,
-        source: "local_base64",
-      };
-    } catch {
-      return null;
-    }
+  if (isUsableRemoteImage(image.remoteUrl)) {
+    return { url: image.remoteUrl, source: "远程" };
   }
-  return null;
+  throw new Error(`${image.label}不可用，请刷新后检查参考图再生成。`);
 }
 
-async function resolveReferenceImages(
+async function resolveLastFrame(projectId: string, previous: ShotItem) {
+  if (isUsableRemoteImage(previous.lastFrameUrl)) {
+    return { url: previous.lastFrameUrl, source: "远程" };
+  }
+  const file = await localFile(projectId, previous.localVideoPath);
+  if (file) {
+    const { stdout } = await execFileAsync(resolveFfmpegBin(), [
+      "-sseof", "-0.15", "-i", file,
+      "-frames:v", "1", "-q:v", "2", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1",
+    ], { encoding: "buffer", maxBuffer: 16 * 1024 * 1024, timeout: 15000 });
+    if (stdout.length) {
+      return { url: `data:image/jpeg;base64,${stdout.toString("base64")}`, source: "本地" };
+    }
+  }
+  throw new Error("无法读取上一镜尾帧，请检查前镜或关闭接力后重试。");
+}
+
+export async function buildSeedanceRequest(
   project: DramaProject,
   episode: Episode,
   shot: ShotItem,
   settings: ProviderSettings
-): Promise<ResolvedReference[]> {
-  const refs: ResolvedReference[] = [];
-
-  // 1. Prioritize character reference portraits first so character identity is strongest
-  if (settings.useCharacterReference) {
-    const involved = project.characters.filter((c) =>
-      shot.characterIds.includes(c.id)
-    );
-    for (const ch of involved.slice(0, 2)) {
-      const resolved = await resolveImageAsUrlOrDataUri(
-        project.id,
-        ch.remoteImageUrl,
-        ch.localImagePath
-      );
-      if (resolved) {
-        refs.push({
-          url: resolved.url,
-          label: `角色「${ch.name}」定妆照`,
-          source: resolved.source,
-        });
-      }
+) {
+  const { images, previous, warnings } = planShotReferences(project, episode, shot, settings);
+  const content: Array<Record<string, unknown>> = [
+    { type: "text", text: assembleSeedancePrompt(project, episode, shot, Boolean(previous), images) },
+  ];
+  const references: string[] = [];
+  const referencePaths: string[] = [];
+  if (previous) {
+    const { url, source } = await resolveLastFrame(project.id, previous);
+    content.push({ type: "image_url", image_url: { url }, role: "first_frame" });
+    references.push(`镜头 #${previous.shotNumber} 尾帧（${source}）`);
+  } else {
+    for (const image of images) {
+      const { url, source } = await resolveImage(project.id, image);
+      content.push({ type: "image_url", image_url: { url }, role: "reference_image" });
+      references.push(`${image.label}（${source}）`);
+      if (source === "本地" && image.localPath) referencePaths.push(image.localPath);
     }
   }
 
-  // 2. Include Episode Scene Anchor image so spatial lighting & set stay unified
-  if (settings.useSceneAnchor) {
-    const sceneResolved = await resolveImageAsUrlOrDataUri(
-      project.id,
-      episode.remoteSceneImageUrl,
-      episode.localSceneImagePath
-    );
-    if (sceneResolved) {
-      refs.push({
-        url: sceneResolved.url,
-        label: `主场景「${episode.primaryLocation || "主舞台"}」空镜`,
-        source: sceneResolved.source,
-      });
-    }
-  }
-
-  return refs.slice(0, 3);
-}
-
-async function extractPrevShotLastFrameDataUrl(
-  project: DramaProject,
-  episode: Episode,
-  shot: ShotItem,
-  settings: ProviderSettings
-): Promise<string | null> {
-  if (!settings.enableFrameContinuity) return null;
-  if (shot.continuityMode !== "continue_prev_frame") return null;
-  if (shot.shotNumber <= 1) return null;
-
-  const prevShot = episode.shots.find(
-    (s) => s.shotNumber === shot.shotNumber - 1
-  );
-  if (!prevShot || prevShot.videoStatus !== "completed") {
-    return null;
-  }
-
-  // CRITICAL: Seedance forbids mixing first_frame with reference_image.
-  // 1. If this shot introduces any character NOT present in prevShot (e.g. Shot 1 had Rival only,
-  //    Shot 2 introduces Monkey King), prevShot's tail frame lacks that character's face/costume!
-  //    We MUST fall back to reference_image mode so Seedance sees every character portrait.
-  const prevCharSet = new Set(prevShot.characterIds || []);
-  const introducesNewCharacter = shot.characterIds.some(
-    (id) => !prevCharSet.has(id)
-  );
-  if (introducesNewCharacter) {
-    return null;
-  }
-
-  // 2. Prevent multi-hop "telephone game" face drift: never chain first_frame -> first_frame -> first_frame,
-  //    and never chain off a close-up shot (特写) where faces/full bodies aren't visible.
-  if (
-    prevShot.continuityMode === "continue_prev_frame" ||
-    /特写/.test(prevShot.shotSize || "")
-  ) {
-    return null;
-  }
-
-  // Prefer official Volcengine cloud last_frame_url returned by return_last_frame: true
-  // (only if its signed TOS URL has not expired!)
-  if (
-    prevShot.lastFrameUrl &&
-    /^https?:\/\//i.test(prevShot.lastFrameUrl) &&
-    !isSignedUrlExpired(prevShot.lastFrameUrl)
-  ) {
-    return prevShot.lastFrameUrl;
-  }
-
-  if (!prevShot.localVideoPath) {
-    return null;
-  }
-
-  const prevAbs = path.join(getProjectDir(project.id), prevShot.localVideoPath);
-  const frameDir = getProjectAssetDir(project.id, "frames");
-  await fs.mkdir(frameDir, { recursive: true });
-  const framePath = path.join(frameDir, `tail_${prevShot.id}_${Date.now()}.jpg`);
-
-  try {
-    const ffmpegBin = resolveFfmpegBin();
-    await execFileAsync(
-      ffmpegBin,
-      [
-        "-y",
-        "-sseof",
-        "-0.15",
-        "-i",
-        prevAbs,
-        "-frames:v",
-        "1",
-        "-q:v",
-        "2",
-        framePath,
-      ],
-      { timeout: 15000 }
-    );
-    const buf = await fs.readFile(framePath);
-    await fs.rm(framePath, { force: true }).catch(() => {});
-    return `data:image/jpeg;base64,${buf.toString("base64")}`;
-  } catch {
-    await fs.rm(framePath, { force: true }).catch(() => {});
-    return null;
-  }
+  const input: VideoInputRecord = {
+    provider: "ark",
+    model: settings.arkVideoModel,
+    mode: previous ? "first_frame" : images.length ? "reference" : "text",
+    references,
+    referencePaths,
+    previousVideoPath: previous?.localVideoPath,
+    warnings,
+  };
+  const { duration, resolution, ratio } = seedanceOutput(settings, project.aspectRatio, shot.durationSec);
+  const payload = {
+    model: settings.arkVideoModel,
+    content,
+    ratio: previous ? "adaptive" : ratio,
+    duration,
+    resolution,
+    generate_audio: settings.generateAudio,
+    return_last_frame: true,
+    ...(settings.seedanceDraftMode ? { draft: true } : {}),
+  };
+  return { payload, input };
 }
 
 export async function generateShotVideo(
@@ -334,7 +204,7 @@ export async function generateShotVideo(
   episode: Episode,
   shot: ShotItem,
   settings: ProviderSettings,
-  onTaskCreated?: (taskId: string) => Promise<void>
+  onTaskCreated?: (taskId: string, input: VideoInputRecord) => Promise<void>
 ): Promise<ShotVideoResult> {
   const dir = getProjectAssetDir(project.id, "shots");
   await fs.mkdir(dir, { recursive: true });
@@ -343,63 +213,6 @@ export async function generateShotVideo(
     return generateMockFfmpegShotVideo(project, episode, shot, dir);
   }
 
-  return generateArkSeedanceVideoWithRetry(
-    project,
-    episode,
-    shot,
-    settings,
-    dir,
-    onTaskCreated
-  );
-}
-
-async function generateArkSeedanceVideoWithRetry(
-  project: DramaProject,
-  episode: Episode,
-  shot: ShotItem,
-  settings: ProviderSettings,
-  dir: string,
-  onTaskCreated?: (taskId: string) => Promise<void>
-): Promise<ShotVideoResult> {
-  try {
-    return await generateArkSeedanceVideo(
-      project,
-      episode,
-      shot,
-      settings,
-      dir,
-      onTaskCreated,
-      false
-    );
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    // Seedance post-generation copyright filter occasionally false-positives on random seeds/faces;
-    // automatically clear failed taskId and retry once with a fresh seed & neutral framing cue
-    if (/copyright/i.test(msg)) {
-      const freshShot: ShotItem = { ...shot, videoTaskId: undefined };
-      return generateArkSeedanceVideo(
-        project,
-        episode,
-        freshShot,
-        settings,
-        dir,
-        onTaskCreated,
-        true
-      );
-    }
-    throw err;
-  }
-}
-
-async function generateArkSeedanceVideo(
-  project: DramaProject,
-  episode: Episode,
-  shot: ShotItem,
-  settings: ProviderSettings,
-  dir: string,
-  onTaskCreated?: (taskId: string) => Promise<void>,
-  safeRetry = false
-): Promise<ShotVideoResult> {
   const apiKey =
     settings.arkVideoApiKey?.trim() || settings.arkApiKey?.trim() || "";
   if (!apiKey) {
@@ -408,197 +221,27 @@ async function generateArkSeedanceVideo(
     );
   }
 
-  const baseUrl = (
-    settings.arkVideoBaseUrl?.trim() ||
-    (settings.arkVideoApiKey?.trim()
-      ? "https://ark.cn-beijing.volces.com/api/v3"
-      : settings.arkBaseUrl)
-  ).replace(/\/+$/, "");
+  const baseUrl = seedanceBaseUrl(settings);
   let taskId = shot.videoTaskId;
+  let input: VideoInputRecord | undefined;
 
-  // Resume existing Seedance task if we already submitted one (断点续传)
+  // Never replace the confirmed image inputs or draft setting on failure.
+  // A resumed task keeps its original input record, if one was captured.
   if (!taskId) {
-    const prevFrameDataUrl = await extractPrevShotLastFrameDataUrl(
-      project,
-      episode,
-      shot,
-      settings
-    );
-    const refs = await resolveReferenceImages(
-      project,
-      episode,
-      shot,
-      settings
-    );
-    const duration = Math.min(Math.max(Math.round(shot.durationSec || 5), 4), 12);
-
-    const buildPromptForMode = (
-      mode: "first_frame_only" | "first_frame_no_role" | "reference" | "single_i2v" | "text_only"
-    ) => {
-      const usePrev = mode === "first_frame_only" || mode === "first_frame_no_role";
-      const activeRefs =
-        mode === "reference"
-          ? refs
-          : mode === "single_i2v"
-            ? refs.slice(0, 1)
-            : [];
-      const base = assembleSeedancePrompt(
-        project,
-        episode,
-        shot,
-        project.characters,
-        usePrev && Boolean(prevFrameDataUrl),
-        activeRefs
-      );
-      return safeRetry
-        ? `${base}\n【重绘要求】更换构图角度，保持角色外观与参考图一致，确保画面为100%原创无版权风险的影视画面，无商标文字。`
-        : base;
-    };
-
-    const buildPayload = (
-      mode: "first_frame_only" | "first_frame_no_role" | "reference" | "single_i2v" | "text_only",
-      opts?: { includeLastFrame?: boolean; includeDraft?: boolean }
-    ) => {
-      const content: Array<Record<string, unknown>> = [
-        {
-          type: "text",
-          text: buildPromptForMode(mode),
-        },
-      ];
-      if (mode === "first_frame_only" && prevFrameDataUrl) {
-        content.push({
-          type: "image_url",
-          image_url: { url: prevFrameDataUrl },
-          role: "first_frame",
-        });
-      } else if (mode === "first_frame_no_role" && prevFrameDataUrl) {
-        content.push({
-          type: "image_url",
-          image_url: { url: prevFrameDataUrl },
-        });
-      } else if (mode === "reference" && refs.length > 0) {
-        for (const ref of refs) {
-          content.push({
-            type: "image_url",
-            image_url: { url: ref.url },
-            role: "reference_image",
-          });
-        }
-      } else if (mode === "single_i2v" && refs.length > 0) {
-        content.push({
-          type: "image_url",
-          image_url: { url: refs[0].url },
-        });
-      }
-      const payload: Record<string, unknown> = {
-        model: settings.arkVideoModel,
-        content,
-        ratio:
-          mode === "first_frame_only" ||
-          mode === "first_frame_no_role" ||
-          mode === "single_i2v"
-            ? "adaptive"
-            : project.aspectRatio,
-        duration,
-        generate_audio: settings.generateAudio,
-      };
-      if (opts?.includeLastFrame !== false) {
-        payload.return_last_frame = true;
-      }
-      if (opts?.includeDraft !== false && settings.seedanceDraftMode) {
-        payload.draft = true;
-      }
-      return payload;
-    };
-
-    const submitTask = (payload: Record<string, unknown>) =>
-      fetch(`${baseUrl}/contents/generations/tasks`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${apiKey}`,
-        },
-        body: JSON.stringify(payload),
-      });
-
-    const primaryMode = prevFrameDataUrl
-      ? "first_frame_only"
-      : refs.length > 0
-        ? "reference"
-        : "text_only";
-
-    let includeLastFrame = true;
-    let includeDraft = Boolean(settings.seedanceDraftMode);
-
-    let createRes = await submitTask(
-      buildPayload(primaryMode, { includeLastFrame, includeDraft })
-    );
-
-    // If model doesn't support return_last_frame or draft, strip unsupported flag & retry once
-    if (!createRes.ok && createRes.status === 400) {
-      let lastErr = await createRes.text().catch(() => "");
-      if (/return_last_frame|draft/i.test(lastErr)) {
-        if (/return_last_frame/i.test(lastErr)) includeLastFrame = false;
-        if (/draft/i.test(lastErr)) includeDraft = false;
-        createRes = await submitTask(
-          buildPayload(primaryMode, { includeLastFrame, includeDraft })
-        );
-        if (!createRes.ok) {
-          lastErr = await createRes.text().catch(() => "");
-        }
-      }
-
-      if (!createRes.ok && createRes.status === 400) {
-        const isPrivacyBlock =
-          /PrivacyInformation|real person|InputImageSensitiveContentDetected/i.test(
-            lastErr
-          );
-        const isParamIssue =
-          /role|reference|first\/last|first_frame|image_url|ratio|mixed|expired|download/i.test(
-            lastErr
-          );
-
-        const fallbackModes: Array<
-          "first_frame_no_role" | "reference" | "single_i2v" | "text_only"
-        > = [];
-
-        if (primaryMode === "first_frame_only") {
-          if (!isPrivacyBlock && isParamIssue) {
-            fallbackModes.push("first_frame_no_role");
-          }
-          if (refs.length > 0) {
-            fallbackModes.push("reference", "single_i2v");
-          }
-          fallbackModes.push("text_only");
-        } else if (primaryMode === "reference") {
-          if (!isPrivacyBlock && isParamIssue && refs.length > 0) {
-            fallbackModes.push("single_i2v");
-          }
-          fallbackModes.push("text_only");
-        }
-
-        for (const nextMode of fallbackModes) {
-          if (!isPrivacyBlock && !isParamIssue) break;
-          createRes = await submitTask(
-            buildPayload(nextMode, { includeLastFrame, includeDraft })
-          );
-          if (createRes.ok) break;
-          lastErr = await createRes.text().catch(() => "");
-          if (createRes.status !== 400) break;
-        }
-      }
-
-      if (!createRes.ok) {
-        throw new Error(
-          `Seedance 任务创建失败 (${createRes.status}): ${lastErr.slice(0, 350)}`
-        );
-      }
-    }
-
+    const request = await buildSeedanceRequest(project, episode, shot, settings);
+    input = request.input;
+    const createRes = await fetch(`${baseUrl}/contents/generations/tasks`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify(request.payload),
+    });
     if (!createRes.ok) {
       const errText = await createRes.text().catch(() => "");
       throw new Error(
-        `Seedance 任务创建失败 (${createRes.status}): ${errText.slice(0, 350)}`
+        `Seedance 任务创建失败 (${createRes.status})，请检查参考图与模型参数后重试：${errText.slice(0, 350)}`
       );
     }
 
@@ -609,7 +252,7 @@ async function generateArkSeedanceVideo(
 
     taskId = createJson.id;
     if (onTaskCreated) {
-      await onTaskCreated(taskId);
+      await onTaskCreated(taskId, input);
     }
   }
 
@@ -617,6 +260,7 @@ async function generateArkSeedanceVideo(
   const maxAttempts = 96;
   let remoteVideoUrl: string | undefined;
   let lastFrameUrl: string | undefined;
+  let completionTokens: number | undefined;
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     const pollRes = await fetch(
@@ -637,6 +281,7 @@ async function generateArkSeedanceVideo(
 
     const taskData = (await pollRes.json()) as {
       status?: string;
+      usage?: { completion_tokens?: number };
       error?: { message?: string } | string;
       content?:
         | { video_url?: string; last_frame_url?: string }
@@ -647,6 +292,10 @@ async function generateArkSeedanceVideo(
 
     const status = (taskData.status || "").toLowerCase();
     if (status === "succeeded" || status === "completed") {
+      const tokens = taskData.usage?.completion_tokens;
+      if (typeof tokens === "number" && Number.isSafeInteger(tokens) && tokens >= 0) {
+        completionTokens = tokens;
+      }
       if (taskData.video_url) {
         remoteVideoUrl = taskData.video_url;
       } else if (
@@ -680,7 +329,7 @@ async function generateArkSeedanceVideo(
         typeof taskData.error === "string"
           ? taskData.error
           : taskData.error?.message || status;
-      throw new Error(`Seedance 视频生成失败: ${reason}`);
+      throw new SeedanceTaskFailed(`Seedance 视频生成失败: ${reason}`);
     }
 
     await new Promise((r) => setTimeout(r, 5000));
@@ -695,7 +344,7 @@ async function generateArkSeedanceVideo(
     throw new Error(`下载 Seedance 视频失败 (${dlRes.status})`);
   }
 
-  const fileName = `${shot.id}_${Date.now()}.mp4`;
+  const fileName = `${randomUUID()}.mp4`;
   const absPath = path.join(dir, fileName);
   await fs.writeFile(absPath, Buffer.from(await dlRes.arrayBuffer()));
 
@@ -706,6 +355,8 @@ async function generateArkSeedanceVideo(
     remoteVideoUrl,
     lastFrameUrl,
     videoTaskId: taskId,
+    input,
+    completionTokens,
   };
 }
 
@@ -737,8 +388,7 @@ async function generateMockFfmpegShotVideo(
   const fontPath = canDrawText ? await resolveCjkFont() : null;
   const fontArg = fontPath ? `fontfile='${fontPath}':` : "";
 
-  const charNames = project.characters
-    .filter((c) => shot.characterIds.includes(c.id))
+  const charNames = castForShot(project, shot)
     .map((c) => c.name)
     .join(" · ");
 
@@ -799,7 +449,7 @@ async function generateMockFfmpegShotVideo(
     });
   }
 
-  const fileName = `${shot.id}_${Date.now()}.mp4`;
+  const fileName = `${randomUUID()}.mp4`;
   const absPath = path.join(dir, fileName);
 
   const audioExpr = `0.06*sin(2*PI*${palette.freq}*t)+0.03*sin(2*PI*${(
@@ -842,5 +492,12 @@ async function generateMockFfmpegShotVideo(
     localVideoPath: relPath,
     videoUrl: buildAssetApiUrl(project.id, relPath),
     videoTaskId: `mock_task_${shot.id}`,
+    input: {
+      provider: "mock",
+      model: "FFmpeg",
+      mode: "mock",
+      references: [],
+      warnings: ["演示视频仅渲染预览，不使用参考图或上一镜尾帧。"],
+    },
   };
 }

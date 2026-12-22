@@ -1,3 +1,5 @@
+import type { CharacterVersion, SceneVersion, VideoVersion } from "./versions";
+
 export type PipelineStage =
   | "script"
   | "characters"
@@ -69,6 +71,12 @@ export interface CharacterProfile {
   remoteImageUrl?: string; // Remote URL returned by Seedream (usable directly as Seedance reference_image)
   localImagePath?: string; // Relative path under data/projects/<projectId>/
   imageError?: string;
+  imageSource?: string;
+  imageCreatedAt?: string;
+  imageAvailable?: boolean;
+  mockPreview?: boolean;
+  imageRemoteOnly?: boolean;
+  imageVersions?: CharacterVersion[];
 }
 
 export type ShotBeatType =
@@ -81,6 +89,16 @@ export type ShotBeatType =
 export type DialogueMode = "spoken" | "voiceover" | "silent";
 
 export type ContinuityMode = "scene_ref" | "continue_prev_frame";
+
+export interface VideoInputRecord {
+  provider: string;
+  model: string;
+  mode: "first_frame" | "reference" | "text" | "mock";
+  references: string[];
+  referencePaths?: string[];
+  previousVideoPath?: string;
+  warnings: string[];
+}
 
 export interface ShotItem {
   id: string;
@@ -108,11 +126,22 @@ export interface ShotItem {
   localVideoPath?: string;
   ttsAudioPath?: string;
   videoError?: string;
+  videoInput?: VideoInputRecord;
+  completionTokens?: number;
+  videoAvailable?: boolean;
+  videoVersions?: VideoVersion[];
+  videoWarning?: string;
+  pendingTaskId?: string;
+  pendingInput?: VideoInputRecord;
   updatedAt?: string;
 }
 
 export interface ComposedOutput {
   status: AssetStatus;
+  source?: string;
+  stale?: boolean;
+  shotPaths?: string[];
+  videoAvailable?: boolean;
   videoUrl?: string;
   localVideoPath?: string;
   subtitleUrl?: string;
@@ -148,6 +177,12 @@ export interface Episode {
   remoteSceneImageUrl?: string;
   localSceneImagePath?: string;
   sceneImageError?: string;
+  sceneImageSource?: string;
+  sceneImageCreatedAt?: string;
+  sceneImageAvailable?: boolean;
+  mockScenePreview?: boolean;
+  sceneRemoteOnly?: boolean;
+  sceneImageVersions?: SceneVersion[];
   hook: string; // 黄金三秒开场钩子
   synopsis: string;
   payoffMoment?: string; // 本集必给的当场反杀/反转爽点
@@ -156,6 +191,7 @@ export interface Episode {
   shots: ShotItem[];
   qualityReview?: StoryboardQualityReview;
   composed?: ComposedOutput;
+  composedVersions?: ComposedOutput[];
 }
 
 export interface AgentLogEntry {
@@ -182,6 +218,7 @@ export interface DramaProject {
   characters: CharacterProfile[];
   episodes: Episode[];
   logs: AgentLogEntry[];
+  revisions?: { id: string; label: string; savedAt: string }[];
   createdAt: string;
   updatedAt: string;
 }

@@ -1,5 +1,6 @@
 import fs from "fs/promises";
 import path from "path";
+import { randomUUID } from "crypto";
 import { execFile } from "child_process";
 import { promisify } from "util";
 import { getProjectAssetDir } from "../storage";
@@ -23,6 +24,7 @@ export async function generateShotTtsAudio(
 
   const dir = getProjectAssetDir(project.id, "audio");
   await fs.mkdir(dir, { recursive: true });
+  const baseName = `tts_${randomUUID()}`;
 
   if (settings.ttsProvider === "openai") {
     if (!settings.openaiApiKey?.trim()) {
@@ -48,16 +50,16 @@ export async function generateShotTtsAudio(
       throw new Error(`TTS 配音 API 失败 (${res.status}): ${errText.slice(0, 200)}`);
     }
 
-    const fileName = `${shot.id}_tts.mp3`;
+    const fileName = `${baseName}.mp3`;
     const absPath = path.join(dir, fileName);
-    await fs.writeFile(absPath, Buffer.from(await res.arrayBuffer()));
+    await fs.writeFile(absPath, Buffer.from(await res.arrayBuffer()), { flag: "wx" });
     return `assets/audio/${fileName}`;
   }
 
   // Mock TTS: on macOS attempt native `say` to generate real Chinese voiceover, fallback silently if unavailable
   if (settings.ttsProvider === "mock" && process.platform === "darwin") {
-    const aiffPath = path.join(dir, `${shot.id}_tts.aiff`);
-    const mp3Name = `${shot.id}_tts.m4a`;
+    const aiffPath = path.join(dir, `${baseName}.aiff`);
+    const mp3Name = `${baseName}.m4a`;
     const mp3Path = path.join(dir, mp3Name);
     try {
       await execFileAsync("say", ["-v", "Tingting", "-o", aiffPath, text], {

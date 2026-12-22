@@ -4,7 +4,17 @@ import type { ProviderSettings } from "@/lib/types";
 
 export async function POST(request: Request) {
   try {
-    const body = (await request.json().catch(() => ({}))) as Partial<ProviderSettings>;
+    const body = (await request.json().catch(() => ({}))) as Partial<ProviderSettings> & {
+      confirmed?: boolean;
+      confirmedModel?: string;
+    };
+    const arkLlmModel = typeof body?.arkLlmModel === "string" ? body.arkLlmModel.trim() : "";
+    if (!arkLlmModel || body.confirmed !== true || body.confirmedModel !== arkLlmModel) {
+      return NextResponse.json(
+        { ok: false, error: "请先确认当前文本模型的调用和费用估算。" },
+        { status: 409 }
+      );
+    }
     const saved = await loadSettings();
 
     const arkApiKey =
@@ -15,7 +25,6 @@ export async function POST(request: Request) {
     const arkBaseUrl = (body.arkBaseUrl || saved.arkBaseUrl)
       .trim()
       .replace(/\/+$/, "");
-    const arkLlmModel = (body.arkLlmModel || saved.arkLlmModel).trim();
 
     if (!arkApiKey) {
       return NextResponse.json(

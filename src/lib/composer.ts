@@ -1,11 +1,13 @@
 import fs from "fs/promises";
 import path from "path";
+import { randomUUID } from "crypto";
 import { execFile } from "child_process";
 import { promisify } from "util";
 import { buildAssetApiUrl, getProjectAssetDir, getProjectDir } from "./storage";
 import { hasFfmpegFilter, resolveFfmpegBin, resolveFfprobeBin } from "./ffmpeg-bin";
 import { generateShotTtsAudio } from "./providers/tts";
 import { burnSubtitlesViaPngOverlay } from "./subtitle-burner";
+import { hasVideo } from "./assets";
 import type {
   ComposedOutput,
   DramaProject,
@@ -227,15 +229,15 @@ export async function composeEpisodeVideo(
   const readyShots = episode.shots
     .slice()
     .sort((a, b) => a.shotNumber - b.shotNumber)
-    .filter((s) => s.videoStatus === "completed" && s.localVideoPath);
+    .filter(hasVideo);
 
   if (readyShots.length === 0) {
     throw new Error("当前分集尚无已生成的分段视频，请先在「分段视频」阶段生成镜头视频。");
   }
 
   const outputDir = getProjectAssetDir(project.id, "composed");
-  const workDir = path.join(outputDir, `work_${episode.id}_${Date.now()}`);
-  await fs.mkdir(workDir, { recursive: true });
+  await fs.mkdir(outputDir, { recursive: true });
+  const workDir = await fs.mkdtemp(path.join(outputDir, "work_"));
 
   const isVertical = project.aspectRatio === "9:16";
   const targetW = isVertical ? 720 : 1280;
@@ -460,7 +462,7 @@ export async function composeEpisodeVideo(
 
     const srtContent = buildSrtContent(subtitleEntries);
     const vttContent = buildVttContent(subtitleEntries);
-    const stamp = Date.now();
+    const stamp = randomUUID();
     const srtFileName = `ep${episode.episodeNumber}_${stamp}.srt`;
     const vttFileName = `ep${episode.episodeNumber}_${stamp}.vtt`;
     const srtAbsPath = path.join(outputDir, srtFileName);
@@ -549,6 +551,7 @@ export async function composeEpisodeVideo(
 
     return {
       status: "completed",
+      shotPaths: readyShots.map((shot) => shot.localVideoPath!),
       localVideoPath: relVideo,
       videoUrl: buildAssetApiUrl(project.id, relVideo),
       localSubtitlePath: relSrt,

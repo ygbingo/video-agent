@@ -1,9 +1,11 @@
+import { appendLog, saveProject } from "./storage";
+import { hasVideo, imageModel, pendingId } from "./assets";
+import { autoPlan, episodeFor, videoTargets, type RunRequest } from "./estimate";
+import { inspectMedia } from "./media";
+import { snapshotProject } from "./revisions";
 import {
-  appendLog,
-  getProject,
-  loadSettings,
-  saveProject,
-} from "./storage";
+  applyCharacterVersion, applySceneVersion, applyVideoVersion, applyComposedVersion,
+} from "./versions";
 import {
   generateEpisodesOutline,
   generateEpisodeStoryboard,
@@ -14,22 +16,11 @@ import {
   generateCharacterImage,
   generateEpisodeSceneImage,
 } from "./providers/image";
-import { generateShotVideo } from "./providers/video";
+import { generateShotVideo, SeedanceTaskFailed } from "./providers/video";
 import { composeEpisodeVideo } from "./composer";
-import type { DramaProject } from "./types";
+import type { DramaProject, Episode, ProviderSettings, CharacterProfile, ShotItem } from "./types";
 
-async function requireProject(projectId: string): Promise<DramaProject> {
-  const project = await getProject(projectId);
-  if (!project) {
-    throw new Error("未找到对应的短剧项目");
-  }
-  return project;
-}
-
-export async function runScriptStage(projectId: string): Promise<DramaProject> {
-  const project = await requireProject(projectId);
-  const settings = await loadSettings();
-
+async function runScriptStage(project: DramaProject, settings: ProviderSettings, auto = false) {
   appendLog(
     project,
     "script",
@@ -43,30 +34,26 @@ export async function runScriptStage(projectId: string): Promise<DramaProject> {
     settings
   );
 
+  if (!script || !characters.length) throw new Error("剧本或角色档案为空，已保留原项目");
+  if (project.script || project.characters.length) await snapshotProject(project, "重建剧本前");
   project.script = script;
   project.title = script.title || project.title;
-  project.characters = characters;
+  if (!auto || !project.characters.length) project.characters = characters;
   project.currentStage = "characters";
   appendLog(
     project,
     "script",
     "success",
-    `剧本圣经《${script.title}》构建完成，同步创建 ${characters.length} 位核心角色档案`
+    `剧本圣经《${script.title}》构建完成，当前共有 ${project.characters.length} 位核心角色`
   );
   return saveProject(project);
 }
 
-export async function runCharacterImageStage(
-  projectId: string,
-  characterId?: string
-): Promise<DramaProject> {
-  const project = await requireProject(projectId);
-  const settings = await loadSettings();
-
-  const targets = characterId
-    ? project.characters.filter((c) => c.id === characterId)
-    : project.characters;
-
+async function runCharacterImageStage(
+  project: DramaProject,
+  settings: ProviderSettings,
+  targets: CharacterProfile[]
+) {
   if (targets.length === 0) {
     throw new Error("没有可生成定妆照的角色，请先完成剧本构建。");
   }
@@ -75,13 +62,13 @@ export async function runCharacterImageStage(
     project,
     "characters",
     "info",
-    characterId
+    targets.length === 1
       ? `开始重绘角色「${targets[0].name}」定妆形象（${settings.imageProvider.toUpperCase()}）`
       : `开始批量生成 ${targets.length} 位角色定妆照（${settings.imageProvider.toUpperCase()}）`
   );
 
   for (const ch of targets) {
-    ch.imageStatus = "generating";
+    if (!ch.imageUrl) ch.imageStatus = "generating";
     ch.imageError = undefined;
   }
   await saveProject(project);
@@ -89,20 +76,18 @@ export async function runCharacterImageStage(
   for (const ch of targets) {
     try {
       const result = await generateCharacterImage(project, ch, settings);
-      ch.imageStatus = "completed";
-      ch.localImagePath = result.localImagePath;
-      ch.imageUrl = result.imageUrl;
-      ch.remoteImageUrl = result.remoteImageUrl;
-      ch.imageError = undefined;
+      applyCharacterVersion(project, ch, {
+        ...result, imageSource: imageModel(settings), imageCreatedAt: new Date().toISOString(),
+      });
       appendLog(
         project,
         "characters",
         "success",
-        `角色「${ch.name}」定妆形象生成完毕，已锁定为视频参考锚点`
+        `角色「${ch.name}」定妆形象生成完毕，已选为当前版本`
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      ch.imageStatus = "failed";
+      if (!ch.imageUrl) ch.imageStatus = "failed";
       ch.imageError = msg;
       appendLog(
         project,
@@ -125,10 +110,7 @@ export async function runCharacterImageStage(
   return saveProject(project);
 }
 
-export async function runEpisodesStage(projectId: string): Promise<DramaProject> {
-  const project = await requireProject(projectId);
-  const settings = await loadSettings();
-
+async function runEpisodesStage(project: DramaProject, settings: ProviderSettings) {
   appendLog(
     project,
     "episodes",
@@ -138,6 +120,8 @@ export async function runEpisodesStage(projectId: string): Promise<DramaProject>
   await saveProject(project);
 
   const episodes = await generateEpisodesOutline(project, settings);
+  if (!episodes.length) throw new Error("未生成有效分集，已保留原有大纲");
+  if (project.episodes.length) await snapshotProject(project, "重写大纲前");
   project.episodes = episodes;
   project.activeEpisodeId = episodes[0]?.id;
   project.currentStage = "storyboard";
@@ -151,21 +135,8 @@ export async function runEpisodesStage(projectId: string): Promise<DramaProject>
   return saveProject(project);
 }
 
-export async function runSceneImageStage(
-  projectId: string,
-  episodeId?: string
-): Promise<DramaProject> {
-  const project = await requireProject(projectId);
-  const settings = await loadSettings();
-
-  const episode =
-    project.episodes.find((e) => e.id === (episodeId || project.activeEpisodeId)) ||
-    project.episodes[0];
-  if (!episode) {
-    throw new Error("未找到对应分集，无法生成主场景定妆图。");
-  }
-
-  episode.sceneImageStatus = "generating";
+async function runSceneImageStage(project: DramaProject, settings: ProviderSettings, episode: Episode) {
+  if (!episode.sceneImageUrl) episode.sceneImageStatus = "generating";
   episode.sceneImageError = undefined;
   appendLog(
     project,
@@ -179,20 +150,22 @@ export async function runSceneImageStage(
 
   try {
     const res = await generateEpisodeSceneImage(project, episode, settings);
-    episode.sceneImageStatus = "completed";
-    episode.localSceneImagePath = res.localImagePath;
-    episode.sceneImageUrl = res.imageUrl;
-    episode.remoteSceneImageUrl = res.remoteImageUrl;
-    episode.sceneImageError = undefined;
+    applySceneVersion(episode, {
+      localSceneImagePath: res.localImagePath,
+      sceneImageUrl: res.imageUrl,
+      remoteSceneImageUrl: res.remoteImageUrl,
+      sceneImageSource: imageModel(settings),
+      sceneImageCreatedAt: new Date().toISOString(),
+    });
     appendLog(
       project,
       "storyboard",
       "success",
-      `第 ${episode.episodeNumber} 集主场景定妆图已就绪，将与人物定妆照协同锁定空间一致性`
+      `第 ${episode.episodeNumber} 集主场景定妆图已就绪，已选为当前版本`
     );
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    episode.sceneImageStatus = "failed";
+    if (!episode.sceneImageUrl) episode.sceneImageStatus = "failed";
     episode.sceneImageError = msg;
     appendLog(
       project,
@@ -205,21 +178,7 @@ export async function runSceneImageStage(
   return saveProject(project);
 }
 
-export async function runStoryboardStage(
-  projectId: string,
-  episodeId?: string
-): Promise<DramaProject> {
-  const project = await requireProject(projectId);
-  const settings = await loadSettings();
-
-  const episode =
-    project.episodes.find((e) => e.id === (episodeId || project.activeEpisodeId)) ||
-    project.episodes[0];
-
-  if (!episode) {
-    throw new Error("请先生成分集剧情大纲，再拆解分段镜头。");
-  }
-
+async function runStoryboardStage(project: DramaProject, settings: ProviderSettings, episode: Episode) {
   project.activeEpisodeId = episode.id;
   appendLog(
     project,
@@ -234,9 +193,14 @@ export async function runStoryboardStage(
     episode,
     settings
   );
+  if (!shots.length) throw new Error("没有生成有效镜头，已保留原分镜");
+  if (episode.shots.length || episode.composed) {
+    await snapshotProject(project, `重拆第 ${episode.episodeNumber} 集前`);
+  }
   episode.shots = shots;
   episode.qualityReview = qualityReview;
   episode.composed = undefined;
+  episode.composedVersions = undefined;
   project.currentStage = "videos";
 
   appendLog(
@@ -250,21 +214,12 @@ export async function runStoryboardStage(
   return saveProject(project);
 }
 
-export async function runOptimizePromptsStage(
-  projectId: string,
-  episodeId?: string,
+async function runOptimizePromptsStage(
+  project: DramaProject,
+  settings: ProviderSettings,
+  episode: Episode,
   shotId?: string
-): Promise<DramaProject> {
-  const project = await requireProject(projectId);
-  const settings = await loadSettings();
-
-  const episode =
-    project.episodes.find((e) => e.id === (episodeId || project.activeEpisodeId)) ||
-    project.episodes[0];
-  if (!episode) {
-    throw new Error("未找到指定分集");
-  }
-
+) {
   const targets = shotId
     ? episode.shots.filter((s) => s.id === shotId)
     : episode.shots;
@@ -302,67 +257,30 @@ export async function runOptimizePromptsStage(
   return saveProject(project);
 }
 
-export async function runShotVideoStage(
-  projectId: string,
-  episodeId: string,
-  shotId?: string,
-  forceRegenerate = false
-): Promise<DramaProject> {
-  const project = await requireProject(projectId);
-  const settings = await loadSettings();
-
-  const episode =
-    project.episodes.find((e) => e.id === episodeId) || project.episodes[0];
-  if (!episode) {
-    throw new Error("未找到指定分集");
-  }
-
-  const targets = shotId
-    ? episode.shots.filter((s) => s.id === shotId)
-    : episode.shots.filter(
-        (s) => forceRegenerate || s.videoStatus !== "completed"
-      );
-
-  if (targets.length === 0) {
-    appendLog(
-      project,
-      "videos",
-      "info",
-      `第 ${episode.episodeNumber} 集所有镜头均已生成完成，无需重复生成。`
-    );
-    return saveProject(project);
-  }
-
-  appendLog(
-    project,
-    "videos",
-    "info",
-    shotId
-      ? `开始生成第 ${episode.episodeNumber} 集 · 镜头 #${targets[0].shotNumber}（${settings.videoProvider.toUpperCase()}）`
-      : `开始批量生成第 ${episode.episodeNumber} 集 ${targets.length} 个分段视频（${settings.videoProvider.toUpperCase()}）`
-  );
-
-  for (const shot of targets) {
-    // Clear stale failed taskId so retrying a failed shot submits a brand-new Seedance task
-    // (only preserve taskId when resuming an interrupted queued/generating task)
-    if (forceRegenerate || shot.videoStatus === "failed") {
-      shot.videoTaskId = undefined;
-    }
-    shot.videoStatus = "generating";
-    shot.videoError = undefined;
-  }
-  await saveProject(project);
-
+async function runShotVideoStage(
+  project: DramaProject,
+  settings: ProviderSettings,
+  episode: Episode,
+  targets: ShotItem[],
+  force = false
+) {
+  appendLog(project, "videos", "info", `处理第 ${episode.episodeNumber} 集 ${targets.length} 个镜头`);
   for (const shot of targets) {
     try {
+      const task = force ? undefined : pendingId(shot);
+      if (!task) {
+        shot.pendingTaskId = undefined;
+        shot.pendingInput = undefined;
+      }
       const result = await generateShotVideo(
         project,
         episode,
-        shot,
+        { ...shot, videoTaskId: task },
         settings,
-        async (taskId) => {
-          shot.videoTaskId = taskId;
-          shot.videoStatus = "queued";
+        async (taskId, input) => {
+          shot.pendingTaskId = taskId;
+          shot.pendingInput = input;
+          if (!hasVideo(shot)) shot.videoStatus = "queued";
           appendLog(
             project,
             "videos",
@@ -373,15 +291,13 @@ export async function runShotVideoStage(
         }
       );
 
-      shot.videoStatus = "completed";
-      shot.localVideoPath = result.localVideoPath;
-      shot.videoUrl = result.videoUrl;
-      shot.remoteVideoUrl = result.remoteVideoUrl;
-      shot.lastFrameUrl = result.lastFrameUrl;
-      shot.videoTaskId = result.videoTaskId;
-      shot.videoError = undefined;
-      shot.updatedAt = new Date().toISOString();
-
+      const videoInput = result.input || shot.pendingInput;
+      applyVideoVersion(episode, shot, {
+        ...result, videoInput, updatedAt: new Date().toISOString(),
+      });
+      if (videoInput?.warnings.length) {
+        appendLog(project, "videos", "warn", `镜头 #${shot.shotNumber} · ${videoInput.warnings.join(" ")}`);
+      }
       appendLog(
         project,
         "videos",
@@ -390,7 +306,11 @@ export async function runShotVideoStage(
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      shot.videoStatus = "failed";
+      // A timeout or download error does not mean the provider task failed.
+      const resume = err instanceof SeedanceTaskFailed ? undefined : pendingId(shot);
+      shot.pendingTaskId = resume;
+      if (!resume) shot.pendingInput = undefined;
+      if (!hasVideo(shot)) shot.videoStatus = resume ? "queued" : "failed";
       shot.videoError = msg;
       appendLog(
         project,
@@ -404,7 +324,7 @@ export async function runShotVideoStage(
 
   if (
     episode.shots.length > 0 &&
-    episode.shots.every((s) => s.videoStatus === "completed")
+    episode.shots.every(hasVideo)
   ) {
     project.currentStage = "compose";
   }
@@ -412,25 +332,7 @@ export async function runShotVideoStage(
   return saveProject(project);
 }
 
-export async function runComposeStage(
-  projectId: string,
-  episodeId?: string
-): Promise<DramaProject> {
-  const project = await requireProject(projectId);
-  const settings = await loadSettings();
-
-  const episode =
-    project.episodes.find((e) => e.id === (episodeId || project.activeEpisodeId)) ||
-    project.episodes[0];
-  if (!episode) {
-    throw new Error("未找到可拼接的分集");
-  }
-
-  episode.composed = {
-    ...(episode.composed || {}),
-    status: "generating",
-    error: undefined,
-  };
+async function runComposeStage(project: DramaProject, settings: ProviderSettings, episode: Episode) {
   appendLog(
     project,
     "compose",
@@ -445,7 +347,7 @@ export async function runComposeStage(
 
   try {
     const composed = await composeEpisodeVideo(project, episode, settings);
-    episode.composed = composed;
+    applyComposedVersion(episode, { ...composed, source: "本地 FFmpeg" });
     project.currentStage = "compose";
     appendLog(
       project,
@@ -456,7 +358,8 @@ export async function runComposeStage(
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     episode.composed = {
-      status: "failed",
+      ...episode.composed,
+      status: episode.composed?.videoUrl ? "completed" : "failed",
       error: msg,
     };
     appendLog(project, "compose", "error", `FFmpeg 合成失败：${msg}`);
@@ -465,78 +368,48 @@ export async function runComposeStage(
   return saveProject(project);
 }
 
-/**
- * Full end-to-end automated pipeline (断点续传：自动跳过已完成的步骤，一路跑通到成片导出)
- */
-export async function runAutoPipeline(
-  projectId: string,
-  episodeId?: string
-): Promise<DramaProject> {
-  let project = await requireProject(projectId);
-  appendLog(
-    project,
-    "system",
-    "info",
-    "启动一键全自动短剧生产 Agent（断点续传模式）"
-  );
-  await saveProject(project);
-
-  if (!project.script || project.characters.length === 0) {
-    project = await runScriptStage(projectId);
+// Use a single settings snapshot from the confirmed preview, including for
+// long-running automatic jobs. Later settings edits apply to the next run.
+export async function executeRun(p: DramaProject, s: ProviderSettings, req: RunRequest) {
+  const ep = episodeFor(p, req.episodeId);
+  const { action } = req;
+  if (action === "script") return runScriptStage(p, s);
+  if (action === "episodes") return runEpisodesStage(p, s);
+  if (action === "characters") {
+    return runCharacterImageStage(p, s, p.characters.filter((c) => !req.characterId || c.id === req.characterId));
   }
+  if (action === "auto") {
+    const plan = autoPlan(p, ep, s);
+    if (plan.script) await runScriptStage(p, s, true);
+    if (plan.episodes) await runEpisodesStage(p, s);
+    const current = episodeFor(p, req.episodeId);
+    if (!current) throw new Error("未生成有效分集");
+    if (plan.storyboard) await runStoryboardStage(p, s, current);
+    if (plan.staged) return p;
 
-  const needsCharImages = project.characters.some(
-    (c) => c.imageStatus !== "completed"
-  );
-  if (needsCharImages) {
-    project = await runCharacterImageStage(projectId);
+    const media = autoPlan(p, current, s);
+    if (media.portraits.length) await runCharacterImageStage(p, s, media.portraits);
+    if (media.scene) await runSceneImageStage(p, s, current);
+    await inspectMedia(p);
+    if (media.portraits.some((c) => c.imageError) || (media.scene && current.sceneImageError)) {
+      throw new Error("定妆生成失败，已保存成功的素材。请检查参考图后再继续。");
+    }
+    if (media.videos.length) {
+      await runShotVideoStage(p, s, current, media.videos);
+      await inspectMedia(p);
+      if (!current.shots.every(hasVideo) || media.videos.some((v) => v.pendingTaskId || v.videoError)) {
+        throw new Error("有镜头未完成，未自动拼接。可在分段视频页检查失败原因或继续轮询。");
+      }
+    }
+    if (media.compose) await runComposeStage(p, s, current);
+    return p;
   }
-
-  if (project.episodes.length === 0) {
-    project = await runEpisodesStage(projectId);
+  if (!ep) throw new Error("未找到指定分集");
+  switch (action) {
+    case "scene": return runSceneImageStage(p, s, ep);
+    case "storyboard": return runStoryboardStage(p, s, ep);
+    case "optimize_prompts": return runOptimizePromptsStage(p, s, ep, req.shotId);
+    case "videos": return runShotVideoStage(p, s, ep, videoTargets(ep, req), req.forceRegenerate);
+    case "compose": return runComposeStage(p, s, ep);
   }
-
-  const targetEp =
-    project.episodes.find((e) => e.id === (episodeId || project.activeEpisodeId)) ||
-    project.episodes[0];
-  if (!targetEp) {
-    throw new Error("自动流水线未能生成有效分集");
-  }
-
-  if (targetEp.shots.length === 0) {
-    project = await runStoryboardStage(projectId, targetEp.id);
-  }
-
-  const settings = await loadSettings();
-  const epBeforeVideo =
-    project.episodes.find((e) => e.id === targetEp.id) || project.episodes[0];
-  if (settings.useSceneAnchor && epBeforeVideo.sceneImageStatus !== "completed") {
-    project = await runSceneImageStage(projectId, epBeforeVideo.id);
-  }
-
-  const refreshedEp =
-    project.episodes.find((e) => e.id === targetEp.id) || project.episodes[0];
-  if (refreshedEp.shots.some((s) => s.videoStatus !== "completed")) {
-    project = await runShotVideoStage(projectId, refreshedEp.id, undefined, false);
-  }
-
-  const epAfterVideo =
-    project.episodes.find((e) => e.id === targetEp.id) || project.episodes[0];
-  if (epAfterVideo.shots.some((s) => s.videoStatus === "completed")) {
-    project = await runComposeStage(projectId, epAfterVideo.id);
-    appendLog(
-      project,
-      "system",
-      "success",
-      `一键全自动流水线执行完毕！第 ${epAfterVideo.episodeNumber} 集已就绪。`
-    );
-  } else {
-    appendLog(
-      project,
-      "system",
-      "warn",
-      `流水线停在分段视频阶段：当前尚无成功生成的镜头，请修复视频配置后在「05 分段视频」重试。`
-    );
-  }
-  return saveProject(project);
 }

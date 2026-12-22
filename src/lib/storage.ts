@@ -1,6 +1,8 @@
 import fs from "fs/promises";
 import path from "path";
 import crypto from "crypto";
+import { hasCut, hasVideo } from "./assets";
+import { inspectMedia } from "./media";
 import type {
   AgentLogEntry,
   DramaProject,
@@ -160,11 +162,11 @@ export async function listProjects(): Promise<ProjectSummary[]> {
     const totalShots = project.episodes.reduce((sum, ep) => sum + ep.shots.length, 0);
     const completedShots = project.episodes.reduce(
       (sum, ep) =>
-        sum + ep.shots.filter((s) => s.videoStatus === "completed").length,
+        sum + ep.shots.filter(hasVideo).length,
       0
     );
     const hasComposedVideo = project.episodes.some(
-      (ep) => ep.composed?.status === "completed"
+      (ep) => hasCut(ep.composed)
     );
 
     summaries.push({
@@ -188,12 +190,14 @@ export async function listProjects(): Promise<ProjectSummary[]> {
 }
 
 export async function getProject(projectId: string): Promise<DramaProject | null> {
+  let project: DramaProject;
   try {
     const raw = await fs.readFile(getProjectFilePath(projectId), "utf-8");
-    return JSON.parse(raw) as DramaProject;
+    project = JSON.parse(raw) as DramaProject;
   } catch {
     return null;
   }
+  return inspectMedia(project);
 }
 
 export async function saveProject(project: DramaProject): Promise<DramaProject> {
@@ -201,11 +205,10 @@ export async function saveProject(project: DramaProject): Promise<DramaProject> 
   const dir = getProjectDir(project.id);
   await fs.mkdir(dir, { recursive: true });
   project.updatedAt = new Date().toISOString();
-  await fs.writeFile(
-    getProjectFilePath(project.id),
-    JSON.stringify(project, null, 2),
-    "utf-8"
-  );
+  const target = getProjectFilePath(project.id);
+  const temp = target + "." + crypto.randomUUID() + ".tmp";
+  await fs.writeFile(temp, JSON.stringify(project, null, 2), { flag: "wx" });
+  await fs.rename(temp, target);
   return project;
 }
 

@@ -1,4 +1,5 @@
 import { createId } from "../storage";
+import { castForShot, characterLook, visualDirection } from "../references";
 import type {
   CharacterProfile,
   ContinuityMode,
@@ -186,7 +187,7 @@ export async function generateEpisodesOutline(
   }
 
   const charSummary = project.characters
-    .map((c) => `- ${c.id} | ${c.name}（${c.role}）：${c.ageAndIdentity}，${c.personality}`)
+    .map((c) => `- ${c.id} | ${characterLook(c)} · ${c.role}，${c.personality}`)
     .join("\n");
 
   const systemPrompt = `你是爆款红果/抖音短剧总编剧。每集总时长仅约 30-50 秒，必须严格遵守【爆款短剧四条铁律】：
@@ -214,7 +215,7 @@ export async function generateEpisodesOutline(
 
   const userPrompt = `剧名：${project.script.title}
 画幅：${project.aspectRatio}
-统一视觉圣经：${project.script.visualBible}
+统一视觉圣经：${visualDirection(project)}
 核心卖点：${project.script.logline}
 全剧主线：${project.script.storyArc}
 核心角色列表：
@@ -252,7 +253,7 @@ ${charSummary}
     primaryLocation: ep.primaryLocation || "核心室内主场景",
     sceneAnchorPrompt:
       ep.sceneAnchorPrompt ||
-      `${ep.primaryLocation || "核心室内主场景"}，无人空镜电影场景定妆图，${project.script?.visualBible || project.visualStyle}，无人物，无文字`,
+      `${ep.primaryLocation || "核心室内主场景"}，无人空镜电影场景定妆图，${visualDirection(project)}，无人物，无文字`,
     sceneImageStatus: "idle",
     hook: ep.hook || "",
     synopsis: ep.synopsis || "",
@@ -314,10 +315,7 @@ export async function generateEpisodeStoryboard(
   }
 
   const charSummary = project.characters
-    .map(
-      (c) =>
-        `- ${c.id} | ${c.name}（${c.role}）外貌锚点：${c.appearancePrompt}`
-    )
+    .map((c) => `- ${c.id} | ${characterLook(c)} · ${c.role}`)
     .join("\n");
 
   const primaryLoc = episode.primaryLocation || "本集单一核心封闭主场景";
@@ -366,18 +364,19 @@ export async function generateEpisodeStoryboard(
 
   const userPrompt = `剧名：${project.script.title}
 画幅：${project.aspectRatio}
-统一视觉圣经：${project.script.visualBible}
+统一视觉圣经：${visualDirection(project)}
 核心角色档案（严禁引入列表外的新命名人物）：
 ${charSummary}
 
 当前分集：第 ${episode.episodeNumber} 集《${episode.title}》
 锁定主场景：${primaryLoc}
+场景陈设与光影：${episode.sceneAnchorPrompt || "遵循统一画风"}
 开场钩子：${episode.hook}
 本集对手戏剧情：${episode.synopsis}
 本集必给反杀爽点：${episode.payoffMoment || "主角利用底牌当场反转打脸反派"}
 结尾悬念卡点：${episode.cliffhanger}
 
-请严格按上述 5 条红线，将本集拆解为正好 ${project.shotsPerEpisode} 个高连贯、一看就懂且极有追剧欲望的镜头。`;
+逐镜核对出镜人物 ID 与姓名、外貌服饰、道具及画风，空镜的 characterIds 留空。请严格按上述 6 条红线，将本集拆解为正好 ${project.shotsPerEpisode} 个高连贯、一看就懂且极有追剧欲望的镜头。`;
 
   const raw = await callChatCompletion(
     [
@@ -404,9 +403,7 @@ ${charSummary}
       durationSec: Math.min(Math.max(Number(s.durationSec) || 5, 4), 6),
       location: s.location || primaryLoc,
       lightingAndMood: s.lightingAndMood || "与主场景统一的电影光影",
-      characterIds: (s.characterIds || [])
-        .filter((id) => validCharIds.has(id))
-        .slice(0, 2),
+      characterIds: [...new Set(s.characterIds || [])].filter((id) => validCharIds.has(id)),
       continuityMode: normalizeContinuity(s.continuityMode, idx),
       visualPrompt: s.visualPrompt || "",
       dialogueMode: normalizeDialogueMode(s.dialogueMode, s.speakerName),
@@ -437,7 +434,7 @@ async function reviewAndRefineStoryboard(
   try {
     const validCharIds = new Set(project.characters.map((c) => c.id));
     const charList = project.characters
-      .map((c) => `${c.id}: ${c.name}（${c.role}）`)
+      .map((c) => `${c.id}: ${characterLook(c)} · ${c.role}`)
       .join(" | ");
 
     const compactShots = initialShots.map((s) => ({
@@ -477,7 +474,9 @@ async function reviewAndRefineStoryboard(
     const criticUser = `剧名：${project.script?.title}
 本集：第 ${episode.episodeNumber} 集《${episode.title}》
 锁定主场景：${episode.primaryLocation || "主场景"}
+统一视觉圣经：${visualDirection(project)}
 合法角色列表：${charList}
+逐镜核对出镜人物 ID、姓名、服装、道具及整体画风。
 当前待审分镜 JSON：
 ${JSON.stringify(compactShots, null, 2)}`;
 
@@ -531,7 +530,9 @@ ${JSON.stringify(compactShots, null, 2)}`;
 }`;
 
     const refineUser = `锁定主场景：${episode.primaryLocation || "主场景"}
+统一视觉圣经：${visualDirection(project)}
 合法角色列表：${charList}
+逐镜核对出镜人物 ID、姓名、服装、道具及整体画风。
 审稿总监指出的待修复问题（必须逐条解决）：
 ${issues.map((item, i) => `${i + 1}. ${item}`).join("\n") || "优化单镜动作简洁度、镜头因果连贯性与结尾悬念张力"}
 
@@ -574,9 +575,8 @@ ${JSON.stringify(compactShots, null, 2)}`;
             "主场景",
           lightingAndMood:
             s.lightingAndMood || initialShots[idx]?.lightingAndMood || "",
-          characterIds: (s.characterIds || initialShots[idx]?.characterIds || [])
-            .filter((id) => validCharIds.has(id))
-            .slice(0, 2),
+          characterIds: [...new Set(s.characterIds || initialShots[idx]?.characterIds || [])]
+            .filter((id) => validCharIds.has(id)),
           continuityMode: normalizeContinuity(
             s.continuityMode || initialShots[idx]?.continuityMode,
             idx
@@ -629,23 +629,20 @@ export async function optimizeShotPromptForSeedance(
   shot: ShotItem,
   settings: ProviderSettings
 ): Promise<string> {
-  const involved = project.characters
-    .filter((c) => shot.characterIds.includes(c.id))
-    .map((c) => `${c.name}（${c.role}）`)
-    .join("、");
+  const involved = castForShot(project, shot);
 
   const dur = Math.min(Math.max(Math.round(shot.durationSec || 5), 4), 12);
   const isLongMultiCut = dur >= 8;
 
   if (settings.llmProvider === "mock") {
     const mid = Math.floor(dur / 2);
-    return `[0-${mid}s] ${shot.cameraMovement}，${involved || "主角"}快速起手发力：${shot.visualPrompt}，衣摆与头发随爆发气流剧烈甩动，动态模糊明显。\n[${mid}-${dur}s] 急速推近特写捕捉物理碰撞瞬间与冲击波扩散，动作连贯流畅、打击感扎实、无肢体扭曲、无穿模。`;
+    return `[0-${mid}s] ${shot.cameraMovement}，${involved.map((c) => c.name).join("、") || "画面主体"}快速起手发力：${shot.visualPrompt}，衣摆与头发随爆发气流剧烈甩动，动态模糊明显。\n[${mid}-${dur}s] 急速推近特写捕捉物理碰撞瞬间与冲击波扩散，动作连贯流畅、打击感扎实、无肢体扭曲、无穿模。`;
   }
 
   const systemPrompt = `你是火山引擎 Seedance 2.5 官方级动作导演与运镜 Prompt 专家。你的唯一任务是把分镜描述改写成**运动丝滑、打击感炸裂、运镜具电影张力**的 Seedance 专属动态提示词。
 
 必须严格遵守以下 Seedance 2.5 实战法则：
-1. 【删除静态海报堆砌】：不要重复描写参考图里已经有的静态服装、脸型、配饰细节（静态词越多越容易锁死成“摆拍僵硬画面”），用角色名指代即可，把 85% 字数全押在**「起手 → 加速发力 → 碰撞物理反馈 → 余波」**的连续动词链与运镜轨迹上！
+1. 【人物与画风】：遵循给定人物名单、外貌、服装、道具与统一画风，不增添人物，不假定图片已附带。用角色名指代，聚焦连续动作与运镜轨迹。
 2. 【强制时间戳分段写法】：
    ${
      isLongMultiCut
@@ -661,15 +658,15 @@ export async function optimizeShotPromptForSeedance(
   "seedancePrompt": "优化后的 Seedance 专属动态与运镜提示词（120-260字，纯中文分段时间轴格式）"
 }`;
 
-  const userPrompt = `项目画风：${project.visualStyle}（${project.aspectRatio}）
+  const userPrompt = `项目画风：${visualDirection(project)}（${project.aspectRatio}）
 主场景：${shot.location || episode.primaryLocation || "主场景"}
-出镜角色：${involved || "主角"}
+出镜角色：${involved.map(characterLook).join("、") || "未指定人物，不新增角色"}
 镜头时长：${dur} 秒
 原始景别与运镜：${shot.shotSize} / ${shot.cameraMovement}
 衔接模式：${
-    shot.continuityMode === "continue_prev_frame"
-      ? "顺接上一镜尾帧继续连贯动作"
-      : "独立机位（已挂载人物与主场景参考图）"
+    settings.enableFrameContinuity && shot.continuityMode === "continue_prev_frame"
+      ? "尽量顺接上一镜的动作"
+      : "独立机位"
   }
 原始分镜画面描述：${shot.visualPrompt}
 光影氛围：${shot.lightingAndMood}
@@ -826,7 +823,7 @@ function buildMockEpisodes(project: DramaProject): Episode[] {
   const ally = project.characters[1] || lead;
   const villain = project.characters[2] || lead;
   const allIds = project.characters.map((c) => c.id);
-  const style = project.script?.visualBible || project.visualStyle;
+  const style = visualDirection(project);
 
   const templates = [
     {
